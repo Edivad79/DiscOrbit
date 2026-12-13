@@ -1,0 +1,201 @@
+import json
+import logging
+import os
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+import azure.functions as func
+import requests
+from azure.identity import DefaultAzureCredential
+from azure.storage.blob import BlobServiceClient, ContentSettings
+
+app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
+
+MUSICBRAINZ_BASE_URL = "https://musicbrainz.org/ws/2"
+COVERART_BASE_URL = "https://coverartarchive.org"
+USER_AGENT = "DiscOrbit/1.0 (https://github.com/Edivad79/DiscOrbit)"
+
+STORAGE_ACCOUNT_NAME = os.getenv("STORAGE_ACCOUNT_NAME", "stdiscorbita")
+COVERS_CONTAINER_NAME = os.getenv("COVERS_CONTAINER_NAME", "covers")
+
+_mb_rate_lock = threading.Lock()
+_last_mb_request_ts = 0.0
+
+
+def _musicbrainz_get(endpoint: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    """Esegue una GET verso MusicBrainz rispettando User-Agent e rate limit (1 req/s)."""
+    global _last_mb_request_ts
+    url = f"{MUSICBRAINZ_BASE_URL}/{endpoint.lstrip('/')}"
+    query_params = {**params, "fmt": "json"}
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+    }
+
+    with _mb_rate_lock:
+        elapsed = time.monotonic() - _last_mb_request_ts
+        if elapsed < 1.1:
+            time.sleep(1.1 - elapsed)
+        response = requests.get(url, params=query_params, headers=headers, timeout=15)
+        _last_mb_request_ts = time.monotonic()
+
+    response.raise_for_status()
+    return response.json()
+
+
+def _fetch_and_store_cover(mbid: str) -> Optional[str]:
+    """Scarica la copertina da Cover Art Archive e la salva su Blob Storage tramite Managed Identity."""
+    caa_url = f"{COVERART_BASE_URL}/release/{mbid}/front-500"
+    headers = {"User-Agent": USER_AGENT}
+
+    try:
+        img_resp = requests.get(caa_url, headers=headers, timeout=15, allow_redirects=True)
+        if img_resp.status_code == 404:
+            return None
+        img_resp.raise_for_status()
+
+        content_type = img_resp.headers.get("Content-Type", "image/jpeg")
+        ext = "png" if "png" in content_type.lower() else "jpg"
+        blob_name = f"{mbid}/front.{ext}"
+
+        account_url = f"https://{STORAGE_ACCOUNT_NAME}.blob.core.windows.net"
+        credential = DefaultAzureCredential()
+        blob_service = BlobServiceClient(account_url=account_url, credential=credential)
+        blob_client = blob_service.get_blob_client(
+            container=COVERS_CONTAINER_NAME, blob=blob_name
+        )
+
+        blob_client.upload_blob(
+            img_resp.content,
+            overwrite=True,
+            content_settings=ContentSettings(content_type=content_type),
+        )
+        return blob_name
+    except Exception as exc:
+        logging.warning("Impossibile recuperare/salvare copertina per %s: %s", mbid, exc)
+        return None
+
+
+def _parse_release_details(release_data: Dict[str, Any], cover_blob: Optional[str]) -> Dict[str, Any]:
+    """Normalizza i metadati MusicBrainz nello schema JSON di DiscOrbit."""
+    artist_credits = release_data.get("artist-credit", [])
+    artist_name = "".join(
+        f"{c.get('name', '')}{c.get('joinphrase', '')}" for c in artist_credits
+    ).strip() or "Artista sconosciuto"
+
+    labels = []
+    catalog_numbers = []
+    for li in release_data.get("label-info", []):
+        label_obj = li.get("label") or {}
+        if label_obj.get("name"):
+            labels.append(label_obj["name"])
+        if li.get("catalog-number"):
+            catalog_numbers.append(li["catalog-number"])
+
+    tracks: List[Dict[str, Any]] = []
+    formats: List[str] = []
+    for medium in release_data.get("media", []):
+        if medium.get("format"):
+            formats.append(medium["format"])
+        for tr in medium.get("tracks", []):
+            tracks.append(
+                {
+                    "position": tr.get("number"),
+                    "title": tr.get("title"),
+                    "duration_ms": tr.get("length"),
+                }
+            )
+
+    date_str = release_data.get("date", "")
+    year = date_str[:4] if len(date_str) >= 4 else None
+
+    return {
+        "mbid": release_data.get("id"),
+        "title": release_data.get("title"),
+        "artist": artist_name,
+        "date": date_str or None,
+        "year": year,
+        "country": release_data.get("country"),
+        "barcode": release_data.get("barcode"),
+        "labels": list(dict.fromkeys(labels)),
+        "catalog_numbers": list(dict.fromkeys(catalog_numbers)),
+        "formats": list(dict.fromkeys(formats)),
+        "disambiguation": release_data.get("disambiguation") or None,
+        "tracklist": tracks,
+        "cover_blob": cover_blob,
+        "source": "musicbrainz",
+    }
+
+
+@app.route(route="lookup", methods=["GET"])
+def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
+    """
+    Cerca un disco su MusicBrainz tramite:
+    - ?barcode=0724349691520
+    oppure
+    - ?title=The+Dark+Side+of+the+Moon&artist=Pink+Floyd
+    """
+    barcode = (req.params.get("barcode") or "").strip()
+    title = (req.params.get("title") or "").strip()
+    artist = (req.params.get("artist") or "").strip()
+
+    if not barcode and not title:
+        return func.HttpResponse(
+            json.dumps(
+                {
+                    "error": "Specifica almeno il parametro 'barcode' oppure 'title' (con opzionale 'artist')."
+                }
+            ),
+            status_code=400,
+            mimetype="application/json",
+        )
+
+    try:
+        if barcode:
+            query = f"barcode:{barcode}"
+        else:
+            query_parts = [f'release:"{title}"']
+            if artist:
+                query_parts.append(f'artist:"{artist}"')
+            query = " AND ".join(query_parts)
+
+        search_res = _musicbrainz_get("release", {"query": query, "limit": 5})
+        releases = search_res.get("releases", [])
+
+        if not releases:
+            return func.HttpResponse(
+                json.dumps({"found": False, "message": "Nessun disco trovato su MusicBrainz."}),
+                status_code=404,
+                mimetype="application/json",
+            )
+
+        best_match_id = releases[0]["id"]
+        full_release = _musicbrainz_get(
+            f"release/{best_match_id}",
+            {"inc": "artists+labels+recordings+release-groups"},
+        )
+
+        cover_blob = _fetch_and_store_cover(best_match_id)
+        normalized = _parse_release_details(full_release, cover_blob)
+
+        return func.HttpResponse(
+            json.dumps({"found": True, "release": normalized}, ensure_ascii=False),
+            status_code=200,
+            mimetype="application/json",
+        )
+
+    except requests.HTTPError as http_err:
+        logging.error("Errore HTTP da MusicBrainz: %s", http_err)
+        return func.HttpResponse(
+            json.dumps({"error": "Errore nella comunicazione con MusicBrainz."}),
+            status_code=502,
+            mimetype="application/json",
+        )
+    except Exception as exc:
+        logging.exception("Errore imprevisto in lookup_release")
+        return func.HttpResponse(
+            json.dumps({"error": str(exc)}),
+            status_code=500,
+            mimetype="application/json",
+        )
