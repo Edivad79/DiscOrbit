@@ -1,0 +1,26 @@
+# Segreti e configurazioni locali Azure / Python / React
+.env
+.env.*
+local.settings.json
+*.publishsettings
+*.pfx
+*.pem
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.python_packages/
+
+# Node / React
+node_modules/
+dist/
+build/
+.vite/
+
+# OS e IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

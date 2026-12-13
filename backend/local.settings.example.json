@@ -1,0 +1,9 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "DOC_INTEL_ENDPOINT": "^<INSERISCI_ENDPOINT_DA_KEY_VAULT_O_PORTALE^>",
+    "MUSICBRAINZ_USER_AGENT": "DiscOrbit-UNISA/1.0 (studenti@unisa.it)"
+  }
+}
