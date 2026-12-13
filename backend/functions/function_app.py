@@ -213,3 +213,74 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
             status_code=500,
             mimetype="application/json",
         )
+
+from urllib.parse import urlparse
+from azure.ai.formrecognizer import DocumentAnalysisClient
+
+
+@app.queue_trigger(
+    arg_name="msg",
+    queue_name="ocr-queue",
+    connection="DiscorbitStorage",
+)
+def process_cover_ocr(msg: func.QueueMessage) -> None:
+    """Legge l'evento Event Grid dalla coda, esegue OCR via Document Intelligence e salva il risultato JSON."""
+    raw_body = msg.get_body().decode("utf-8")
+    logging.info("Messaggio ricevuto su ocr-queue: %s", raw_body)
+
+    event_data = json.loads(raw_body)
+    if isinstance(event_data, list):
+        event_data = event_data[0]
+
+    blob_url = (event_data.get("data") or {}).get("url")
+    if not blob_url:
+        logging.warning("Evento privo di data.url, ignorato.")
+        return
+
+    parsed = urlparse(blob_url)
+    path_parts = parsed.path.lstrip("/").split("/", 1)
+    if len(path_parts) != 2:
+        logging.warning("Path blob non valido: %s", parsed.path)
+        return
+
+    container_name, blob_name = path_parts
+    credential = DefaultAzureCredential()
+    blob_service = BlobServiceClient(
+        account_url=f"https://{STORAGE_ACCOUNT_NAME}.blob.core.windows.net",
+        credential=credential,
+    )
+    out_container = os.getenv("OCR_RESULTS_CONTAINER_NAME", "ocr-results")
+
+    try:
+        image_bytes = (
+            blob_service.get_blob_client(container=container_name, blob=blob_name)
+            .download_blob()
+            .readall()
+        )
+        doc_endpoint = os.environ["DOC_INTEL_ENDPOINT"]
+        doc_client = DocumentAnalysisClient(endpoint=doc_endpoint, credential=credential)
+        poller = doc_client.begin_analyze_document("prebuilt-read", document=image_bytes)
+        result = poller.result()
+
+        lines = [line.content for page in result.pages for line in page.lines]
+        ocr_payload = {
+            "status": "succeeded",
+            "source_blob": f"{container_name}/{blob_name}",
+            "full_text": result.content,
+            "lines": lines,
+            "line_count": len(lines),
+        }
+        blob_service.get_blob_client(container=out_container, blob=f"{blob_name}.json").upload_blob(
+            json.dumps(ocr_payload, ensure_ascii=False, indent=2),
+            overwrite=True,
+            content_settings=ContentSettings(content_type="application/json"),
+        )
+        logging.info("OCR completato e salvato in %s/%s.json", out_container, blob_name)
+    except Exception as exc:
+        logging.exception("Errore durante OCR per %s/%s", container_name, blob_name)
+        err_payload = {"status": "error", "source_blob": f"{container_name}/{blob_name}", "error": repr(exc)}
+        blob_service.get_blob_client(container=out_container, blob=f"{blob_name}.error.json").upload_blob(
+            json.dumps(err_payload, ensure_ascii=False, indent=2),
+            overwrite=True,
+            content_settings=ContentSettings(content_type="application/json"),
+        )
