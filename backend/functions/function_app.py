@@ -14,7 +14,7 @@ app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
 MUSICBRAINZ_BASE_URL = "https://musicbrainz.org/ws/2"
 COVERART_BASE_URL = "https://coverartarchive.org"
-USER_AGENT = "DiscOrbit/1.0 (https://github.com/Edivad79/DiscOrbit)"
+USER_AGENT = "DiscOrbit/1.0 ( giuseppe@discorbit.app )"
 
 STORAGE_ACCOUNT_NAME = os.getenv("STORAGE_ACCOUNT_NAME", "stdiscorbita")
 COVERS_CONTAINER_NAME = os.getenv("COVERS_CONTAINER_NAME", "covers")
@@ -24,7 +24,7 @@ _last_mb_request_ts = 0.0
 
 
 def _musicbrainz_get(endpoint: str, params: Dict[str, Any]) -> Dict[str, Any]:
-    """Esegue una GET verso MusicBrainz rispettando User-Agent e rate limit (1 req/s)."""
+    """Esegue una GET verso MusicBrainz rispettando User-Agent, rate limit (1 req/s) e retry su 503/429."""
     global _last_mb_request_ts
     url = f"{MUSICBRAINZ_BASE_URL}/{endpoint.lstrip('/')}"
     query_params = {**params, "fmt": "json"}
@@ -33,15 +33,27 @@ def _musicbrainz_get(endpoint: str, params: Dict[str, Any]) -> Dict[str, Any]:
         "Accept": "application/json",
     }
 
-    with _mb_rate_lock:
-        elapsed = time.monotonic() - _last_mb_request_ts
-        if elapsed < 1.1:
-            time.sleep(1.1 - elapsed)
-        response = requests.get(url, params=query_params, headers=headers, timeout=15)
-        _last_mb_request_ts = time.monotonic()
+    last_resp = None
+    for attempt in range(4):
+        with _mb_rate_lock:
+            elapsed = time.monotonic() - _last_mb_request_ts
+            if elapsed < 1.2:
+                time.sleep(1.2 - elapsed)
+            response = requests.get(url, params=query_params, headers=headers, timeout=15)
+            _last_mb_request_ts = time.monotonic()
 
-    response.raise_for_status()
-    return response.json()
+        last_resp = response
+        if response.status_code in (429, 503):
+            wait_sec = 1.5 * (attempt + 1)
+            logging.warning("MusicBrainz %s al tentativo %d, attendo %.1fs", response.status_code, attempt + 1, wait_sec)
+            time.sleep(wait_sec)
+            continue
+
+        response.raise_for_status()
+        return response.json()
+
+    last_resp.raise_for_status()
+    return {}
 
 
 def _fetch_and_store_cover(mbid: str) -> Optional[str]:
@@ -186,9 +198,11 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
         )
 
     except requests.HTTPError as http_err:
-        logging.error("Errore HTTP da MusicBrainz: %s", http_err)
+        status = http_err.response.status_code if http_err.response is not None else 502
+        detail = http_err.response.text[:300] if http_err.response is not None else str(http_err)
+        logging.error("Errore HTTP %s da MusicBrainz: %s", status, detail)
         return func.HttpResponse(
-            json.dumps({"error": "Errore nella comunicazione con MusicBrainz."}),
+            json.dumps({"error": "Errore nella comunicazione con MusicBrainz.", "upstream_status": status, "detail": detail}),
             status_code=502,
             mimetype="application/json",
         )
