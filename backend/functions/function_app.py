@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Optional
 import azure.functions as func
 import requests
 from azure.identity import DefaultAzureCredential
+from azure.cosmos import CosmosClient
+from azure.cosmos.exceptions import CosmosResourceNotFoundError
 from azure.storage.blob import BlobServiceClient, ContentSettings
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
@@ -21,6 +23,49 @@ COVERS_CONTAINER_NAME = os.getenv("COVERS_CONTAINER_NAME", "covers")
 
 _mb_rate_lock = threading.Lock()
 _last_mb_request_ts = 0.0
+
+COSMOS_ENDPOINT = os.getenv("COSMOS_ENDPOINT", "").strip()
+COSMOS_DB_NAME = os.getenv("COSMOS_DB_NAME", "discorbit").strip()
+COSMOS_CONTAINER_NAME = os.getenv("COSMOS_CONTAINER_NAME", "releases").strip()
+_cosmos_container = None
+
+
+def _get_releases_container():
+    global _cosmos_container
+    if not COSMOS_ENDPOINT:
+        return None
+    if _cosmos_container is None:
+        client = CosmosClient(url=COSMOS_ENDPOINT, credential=DefaultAzureCredential())
+        _cosmos_container = client.get_database_client(COSMOS_DB_NAME).get_container_client(
+            COSMOS_CONTAINER_NAME
+        )
+    return _cosmos_container
+
+
+def _read_release_from_cosmos(doc_id: str) -> Optional[Dict[str, Any]]:
+    container = _get_releases_container()
+    if container is None or not doc_id:
+        return None
+    try:
+        item = container.read_item(item=doc_id, partition_key=doc_id)
+        return {k: v for k, v in item.items() if not k.startswith("_")}
+    except CosmosResourceNotFoundError:
+        return None
+    except Exception as exc:
+        logging.warning("Lettura Cosmos DB non riuscita per %s: %s", doc_id, exc)
+        return None
+
+
+def _save_release_to_cosmos(doc_id: str, release_payload: Dict[str, Any]) -> None:
+    container = _get_releases_container()
+    if container is None or not doc_id:
+        return
+    try:
+        doc = {**release_payload, "id": doc_id}
+        container.upsert_item(body=doc)
+    except Exception as exc:
+        logging.warning("Salvataggio Cosmos DB non riuscito per %s: %s", doc_id, exc)
+
 
 
 def _musicbrainz_get(endpoint: str, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -183,6 +228,14 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
             )
 
         best_match_id = releases[0]["id"]
+        cached_release = _read_release_from_cosmos(best_match_id)
+        if cached_release is not None:
+            return func.HttpResponse(
+                json.dumps({"found": True, "release": cached_release, "cache": "cosmos"}, ensure_ascii=False),
+                status_code=200,
+                mimetype="application/json",
+            )
+
         full_release = _musicbrainz_get(
             f"release/{best_match_id}",
             {"inc": "artists+labels+recordings+release-groups"},
@@ -190,9 +243,10 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
 
         cover_blob = _fetch_and_store_cover(best_match_id)
         normalized = _parse_release_details(full_release, cover_blob)
+        _save_release_to_cosmos(best_match_id, normalized)
 
         return func.HttpResponse(
-            json.dumps({"found": True, "release": normalized}, ensure_ascii=False),
+            json.dumps({"found": True, "release": normalized, "cache": "miss"}, ensure_ascii=False),
             status_code=200,
             mimetype="application/json",
         )
