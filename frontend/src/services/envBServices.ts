@@ -66,3 +66,95 @@ export function buildSearchRetrievalPlan(request: SearchRetrievalRequest) {
     },
   };
 }
+
+export interface EnvBUserProfilePayload {
+  displayName: string;
+  email?: string;
+  preferredCurrency?: string;
+}
+
+export interface EnvBScanRecordPayload {
+  sourceType: "barcode" | "cover-ocr" | "manual";
+  rawQueryOrText?: string;
+  matchedReleaseMbid?: string;
+  scannedAt?: string;
+}
+
+export interface EnvBCollectionItemPayload {
+  releaseMbid?: string;
+  title: string;
+  artist: string;
+  listType: "collection" | "wishlist";
+  format?: string;
+  year?: string;
+  notes?: string;
+}
+
+function requireNonEmptyUserId(userId: string): string {
+  const normalized = userId.trim();
+  if (!normalized) {
+    throw new Error("userId obbligatorio per il partition key /userId in Environment B.");
+  }
+  return normalized;
+}
+
+export function createUserProfileRef(userId: string, payload: EnvBUserProfilePayload) {
+  const uid = requireNonEmptyUserId(userId);
+  return buildCosmosDocumentRef(
+    "users",
+    uid,
+    {
+      userId: uid,
+      displayName: payload.displayName.trim(),
+      email: payload.email?.trim() || undefined,
+      preferredCurrency: payload.preferredCurrency?.trim() || "EUR",
+    },
+    `user-${uid}`,
+  );
+}
+
+export function createScanRecordRef(
+  userId: string,
+  payload: EnvBScanRecordPayload,
+  scanId?: string,
+) {
+  const uid = requireNonEmptyUserId(userId);
+  return buildCosmosDocumentRef(
+    "scans",
+    uid,
+    {
+      userId: uid,
+      sourceType: payload.sourceType,
+      rawQueryOrText: payload.rawQueryOrText?.trim() || undefined,
+      matchedReleaseMbid: payload.matchedReleaseMbid?.trim() || undefined,
+      scannedAt: payload.scannedAt ?? new Date().toISOString(),
+    },
+    scanId,
+  );
+}
+
+export function createCollectionItemRef(
+  userId: string,
+  payload: EnvBCollectionItemPayload,
+  itemId?: string,
+) {
+  const uid = requireNonEmptyUserId(userId);
+  if (!payload.title.trim() || !payload.artist.trim()) {
+    throw new Error("Titolo e artista sono obbligatori per un elemento in items.");
+  }
+  return buildCosmosDocumentRef(
+    "items",
+    uid,
+    {
+      userId: uid,
+      releaseMbid: payload.releaseMbid?.trim() || undefined,
+      title: payload.title.trim(),
+      artist: payload.artist.trim(),
+      listType: payload.listType,
+      format: payload.format?.trim() || undefined,
+      year: payload.year?.trim() || undefined,
+      notes: payload.notes?.trim() || undefined,
+    },
+    itemId,
+  );
+}
