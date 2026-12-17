@@ -1,8 +1,8 @@
 ﻿export type EnvBContainerName = "items" | "scans" | "users";
 
-export interface EnvBContainerDefinition {
-  name: EnvBContainerName;
-  partitionKey: "/userId";
+export interface EnvBContainerSpec {
+  readonly name: EnvBContainerName;
+  readonly partitionKey: "/userId";
 }
 
 export const envBConfig = {
@@ -16,21 +16,32 @@ export const envBConfig = {
       { name: "items", partitionKey: "/userId" },
       { name: "scans", partitionKey: "/userId" },
       { name: "users", partitionKey: "/userId" },
-    ] satisfies readonly EnvBContainerDefinition[],
+    ] as const satisfies readonly EnvBContainerSpec[],
   },
   openAi: {
     accountName: "oai-discorbit-b",
     deploymentName: "gpt-4-1-mini",
-    capabilities: ["ocr-metadata-structuring", "edition-comparison"] as const,
+    capabilities: ["structured-extraction", "edition-comparison"] as const,
   },
   search: {
     serviceName: "srch-discorbit-b",
     tier: "free",
-    capabilities: ["source-cited-retrieval"] as const,
+    capabilities: ["rag", "source-citations"] as const,
   },
 } as const;
 
-export function getEnvBContainerPartitionKey(containerName: EnvBContainerName): "/userId" {
-  const found = envBConfig.cosmos.containers.find((c) => c.name === containerName);
-  return found ? found.partitionKey : "/userId";
+export function getEnvBContainerSpec(name: EnvBContainerName): EnvBContainerSpec {
+  const spec = envBConfig.cosmos.containers.find((container) => container.name === name);
+  if (!spec) {
+    throw new Error(`Container sconosciuto per Environment B: ${name}`);
+  }
+  return spec;
+}
+
+export function getEnvBContainerPartitionKey(name: EnvBContainerName): "/userId" {
+  return getEnvBContainerSpec(name).partitionKey;
+}
+
+export function getEnvBContainerNames(): readonly EnvBContainerName[] {
+  return envBConfig.cosmos.containers.map((container) => container.name);
 }
