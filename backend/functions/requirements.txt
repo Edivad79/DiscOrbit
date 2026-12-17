@@ -3,3 +3,4 @@ requests
 azure-identity
 azure-storage-blob
 azure-ai-formrecognizer
+azure-cosmos
