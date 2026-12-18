@@ -136,21 +136,34 @@ export function App() {
   const [loading, setLoading] = useState(false);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setError("");
-    setLookupResult(null);
-    setLoading(true);
+  event.preventDefault();
+  setError("");
+  setLookupResult(null);
 
-    try {
-      const data = await lookupRelease({ barcode, title, artist });
-      setLookupResult(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Errore durante la ricerca");
-    } finally {
-      setLoading(false);
-    }
+  const hasBarcode = Boolean(barcode.trim());
+  const hasTitle = Boolean(title.trim());
+  const hasArtist = Boolean(artist.trim());
+
+  if (!hasBarcode && !hasTitle && !hasArtist) {
+    setError("Inserisci almeno uno dei 3 campi (barcode, titolo o artista) per effettuare la ricerca.");
+    return;
   }
 
+  setLoading(true);
+
+  try {
+    const data = await lookupRelease({ barcode, title, artist });
+    setLookupResult(data);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("400")) {
+      setError("Richiesta non valida (400): inserisci un barcode oppure titolo e/o artista.");
+    } else {
+      setError(err instanceof Error ? err.message : "Errore durante la ricerca");
+    }
+  } finally {
+    setLoading(false);
+  }
+}
   return (
     <main className="app">
       <h1>DiscOrbit</h1>
