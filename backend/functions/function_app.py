@@ -338,3 +338,201 @@ def process_cover_ocr(msg: func.QueueMessage) -> None:
             overwrite=True,
             content_settings=ContentSettings(content_type="application/json"),
         )
+
+import uuid
+
+ENV_B_CONTAINERS = {"items", "scans", "users"}
+_env_b_containers_cache: Dict[str, Any] = {}
+
+
+def _get_env_b_container(container_name: str):
+    if container_name not in ENV_B_CONTAINERS:
+        raise ValueError(f"Container Environment B non valido: {container_name}")
+    if not COSMOS_ENDPOINT:
+        raise RuntimeError("COSMOS_ENDPOINT non configurato.")
+    if container_name not in _env_b_containers_cache:
+        client = CosmosClient(url=COSMOS_ENDPOINT, credential=DefaultAzureCredential())
+        _env_b_containers_cache[container_name] = client.get_database_client(
+            COSMOS_DB_NAME
+        ).get_container_client(container_name)
+    return _env_b_containers_cache[container_name]
+
+
+def _require_user_id(raw_user_id: Optional[str]) -> str:
+    uid = (raw_user_id or "").strip()
+    if not uid:
+        raise ValueError("userId obbligatorio per il partition key /userId in Environment B.")
+    return uid
+
+
+def _json_resp(payload: Dict[str, Any], status_code: int = 200) -> func.HttpResponse:
+    return func.HttpResponse(
+        json.dumps(payload, ensure_ascii=False),
+        status_code=status_code,
+        mimetype="application/json",
+    )
+
+
+@app.route(route="env-b/users/{user_id}", methods=["GET", "PUT", "DELETE"])
+def env_b_user_profile(req: func.HttpRequest) -> func.HttpResponse:
+    try:
+        uid = _require_user_id(req.route_params.get("user_id"))
+        container = _get_env_b_container("users")
+        doc_id = f"user-{uid}"
+
+        if req.method == "DELETE":
+            try:
+                container.delete_item(item=doc_id, partition_key=uid)
+                return _json_resp({"deleted": True, "id": doc_id, "userId": uid})
+            except CosmosResourceNotFoundError:
+                return _json_resp({"error": "Utente non trovato."}, status_code=404)
+
+        if req.method == "GET":
+            try:
+                item = container.read_item(item=doc_id, partition_key=uid)
+                clean = {k: v for k, v in item.items() if not k.startswith("_")}
+                return _json_resp({"user": clean})
+            except CosmosResourceNotFoundError:
+                return _json_resp({"error": "Profilo utente non trovato."}, status_code=404)
+
+        body = req.get_json()
+        display_name = (body.get("displayName") or "").strip()
+        if not display_name:
+            return _json_resp({"error": "displayName obbligatorio."}, status_code=400)
+
+        doc = {
+            "id": doc_id,
+            "userId": uid,
+            "displayName": display_name,
+            "email": (body.get("email") or "").strip() or None,
+            "preferredCurrency": (body.get("preferredCurrency") or "EUR").strip() or "EUR",
+        }
+        saved = container.upsert_item(body=doc)
+        clean = {k: v for k, v in saved.items() if not k.startswith("_")}
+        return _json_resp({"user": clean}, status_code=200)
+    except ValueError as exc:
+        return _json_resp({"error": str(exc)}, status_code=400)
+    except Exception as exc:
+        logging.exception("Errore in env_b_user_profile")
+        return _json_resp({"error": str(exc)}, status_code=500)
+
+
+@app.route(route="env-b/scans", methods=["GET", "POST", "DELETE"])
+def env_b_scans(req: func.HttpRequest) -> func.HttpResponse:
+    try:
+        container = _get_env_b_container("scans")
+
+        if req.method == "DELETE":
+            uid = _require_user_id(req.params.get("userId"))
+            scan_id = (req.params.get("id") or "").strip()
+            if not scan_id:
+                raise ValueError("id obbligatorio per cancellare una scansione.")
+            try:
+                container.delete_item(item=scan_id, partition_key=uid)
+                return _json_resp({"deleted": True, "id": scan_id, "userId": uid})
+            except CosmosResourceNotFoundError:
+                return _json_resp({"error": "Scansione non trovata."}, status_code=404)
+
+        if req.method == "GET":
+            uid = _require_user_id(req.params.get("userId"))
+            query = "SELECT * FROM c WHERE c.userId = @userId ORDER BY c.scannedAt DESC"
+            items = list(
+                container.query_items(
+                    query=query,
+                    parameters=[{"name": "@userId", "value": uid}],
+                    partition_key=uid,
+                )
+            )
+            clean = [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
+            return _json_resp({"userId": uid, "scans": clean})
+
+        body = req.get_json()
+        uid = _require_user_id(body.get("userId"))
+        source_type = (body.get("sourceType") or "").strip()
+        if source_type not in {"barcode", "cover-ocr", "manual"}:
+            return _json_resp(
+                {"error": "sourceType deve essere uno tra: barcode, cover-ocr, manual."},
+                status_code=400,
+            )
+
+        doc_id = (body.get("id") or "").strip() or str(uuid.uuid4())
+        doc = {
+            "id": doc_id,
+            "userId": uid,
+            "sourceType": source_type,
+            "rawQueryOrText": (body.get("rawQueryOrText") or "").strip() or None,
+            "matchedReleaseMbid": (body.get("matchedReleaseMbid") or "").strip() or None,
+            "scannedAt": (body.get("scannedAt") or "").strip() or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        saved = container.upsert_item(body=doc)
+        clean = {k: v for k, v in saved.items() if not k.startswith("_")}
+        return _json_resp({"scan": clean}, status_code=201)
+    except ValueError as exc:
+        return _json_resp({"error": str(exc)}, status_code=400)
+    except Exception as exc:
+        logging.exception("Errore in env_b_scans")
+        return _json_resp({"error": str(exc)}, status_code=500)
+
+
+@app.route(route="env-b/items", methods=["GET", "POST", "DELETE"])
+def env_b_items(req: func.HttpRequest) -> func.HttpResponse:
+    try:
+        container = _get_env_b_container("items")
+
+        if req.method == "DELETE":
+            uid = _require_user_id(req.params.get("userId"))
+            item_id = (req.params.get("id") or "").strip()
+            if not item_id:
+                raise ValueError("id obbligatorio per cancellare un elemento.")
+            try:
+                container.delete_item(item=item_id, partition_key=uid)
+                return _json_resp({"deleted": True, "id": item_id, "userId": uid})
+            except CosmosResourceNotFoundError:
+                return _json_resp({"error": "Elemento non trovato."}, status_code=404)
+
+        if req.method == "GET":
+            uid = _require_user_id(req.params.get("userId"))
+            query = "SELECT * FROM c WHERE c.userId = @userId"
+            items = list(
+                container.query_items(
+                    query=query,
+                    parameters=[{"name": "@userId", "value": uid}],
+                    partition_key=uid,
+                )
+            )
+            clean = [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
+            return _json_resp({"userId": uid, "items": clean})
+
+        body = req.get_json()
+        uid = _require_user_id(body.get("userId"))
+        title = (body.get("title") or "").strip()
+        artist = (body.get("artist") or "").strip()
+        list_type = (body.get("listType") or "collection").strip()
+        if not title or not artist:
+            return _json_resp({"error": "title e artist sono obbligatori."}, status_code=400)
+        if list_type not in {"collection", "wishlist"}:
+            return _json_resp(
+                {"error": "listType deve essere 'collection' oppure 'wishlist'."},
+                status_code=400,
+            )
+
+        doc_id = (body.get("id") or "").strip() or str(uuid.uuid4())
+        doc = {
+            "id": doc_id,
+            "userId": uid,
+            "releaseMbid": (body.get("releaseMbid") or "").strip() or None,
+            "title": title,
+            "artist": artist,
+            "listType": list_type,
+            "format": (body.get("format") or "").strip() or None,
+            "year": (body.get("year") or "").strip() or None,
+            "notes": (body.get("notes") or "").strip() or None,
+        }
+        saved = container.upsert_item(body=doc)
+        clean = {k: v for k, v in saved.items() if not k.startswith("_")}
+        return _json_resp({"item": clean}, status_code=201)
+    except ValueError as exc:
+        return _json_resp({"error": str(exc)}, status_code=400)
+    except Exception as exc:
+        logging.exception("Errore in env_b_items")
+        return _json_resp({"error": str(exc)}, status_code=500)
