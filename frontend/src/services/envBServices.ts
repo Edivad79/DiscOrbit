@@ -158,3 +158,85 @@ export function createCollectionItemRef(
     itemId,
   );
 }
+
+export function getEnvBApiBaseUrl(): string {
+  const raw = (import.meta.env.VITE_ENV_B_API_BASE_URL as string | undefined) ?? "";
+  return raw.trim().replace(/\/+$/, "");
+}
+
+async function envBRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const baseUrl = getEnvBApiBaseUrl();
+  if (!baseUrl) {
+    throw new Error("VITE_ENV_B_API_BASE_URL non configurato.");
+  }
+  const res = await fetch(`${baseUrl}${path}`, {
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`Environment B HTTP ${res.status}${text ? `: ${text}` : ""}`);
+  }
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  return (await res.json()) as T;
+}
+
+export function listEnvBItems(userId: string) {
+  const uid = encodeURIComponent(requireNonEmptyUserId(userId));
+  return envBRequest<unknown[]>(`/env-b/items?userId=${uid}`);
+}
+
+export function saveEnvBItem(ref: CosmosDocumentRef<EnvBCollectionItemPayload>) {
+  requireNonEmptyUserId(ref.userId);
+  return envBRequest<unknown>(`/env-b/items`, {
+    method: "POST",
+    body: JSON.stringify({ id: ref.id, ...ref.payload }),
+  });
+}
+
+export function deleteEnvBItem(userId: string, id: string) {
+  const uid = encodeURIComponent(requireNonEmptyUserId(userId));
+  const itemId = encodeURIComponent(id.trim());
+  return envBRequest<void>(`/env-b/items/${itemId}?userId=${uid}`, {
+    method: "DELETE",
+  });
+}
+
+export function listEnvBScans(userId: string) {
+  const uid = encodeURIComponent(requireNonEmptyUserId(userId));
+  return envBRequest<unknown[]>(`/env-b/scans?userId=${uid}`);
+}
+
+export function saveEnvBScan(ref: CosmosDocumentRef<EnvBScanRecordPayload>) {
+  requireNonEmptyUserId(ref.userId);
+  return envBRequest<unknown>(`/env-b/scans`, {
+    method: "POST",
+    body: JSON.stringify({ id: ref.id, ...ref.payload }),
+  });
+}
+
+export function deleteEnvBScan(userId: string, id: string) {
+  const uid = encodeURIComponent(requireNonEmptyUserId(userId));
+  const scanId = encodeURIComponent(id.trim());
+  return envBRequest<void>(`/env-b/scans/${scanId}?userId=${uid}`, {
+    method: "DELETE",
+  });
+}
+
+export function getEnvBUser(userId: string) {
+  const uid = encodeURIComponent(requireNonEmptyUserId(userId));
+  return envBRequest<unknown>(`/env-b/users/${uid}`);
+}
+
+export function upsertEnvBUser(ref: CosmosDocumentRef<EnvBUserProfilePayload>) {
+  const uid = encodeURIComponent(requireNonEmptyUserId(ref.userId));
+  return envBRequest<unknown>(`/env-b/users/${uid}`, {
+    method: "PUT",
+    body: JSON.stringify({ id: ref.id, ...ref.payload }),
+  });
+}

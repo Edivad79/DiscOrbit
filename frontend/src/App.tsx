@@ -1,6 +1,15 @@
 ﻿import { useState, type FormEvent } from "react";
-import { createCollectionItemRef, createScanRecordRef } from "./services/envBServices";
-import { lookupRelease, type LookupResponse, type ReleaseData } from "./services/lookupService";
+import {
+  createCollectionItemRef,
+  createScanRecordRef,
+  deleteEnvBItem,
+  getEnvBApiBaseUrl,
+  listEnvBItems,
+  listEnvBScans,
+  saveEnvBItem,
+  saveEnvBScan,
+} from "./services/envBServices";
+import { lookupRelease, type LookupResponse } from "./services/lookupService";
 import "./App.css";
 
 function resolveCoverSrc(coverBlob?: unknown): string | null {
@@ -14,227 +23,249 @@ function resolveCoverSrc(coverBlob?: unknown): string | null {
   if (
     trimmed.startsWith("http://") ||
     trimmed.startsWith("https://") ||
-    trimmed.startsWith("data:image/") ||
-    trimmed.startsWith("blob:")
+    trimmed.startsWith("data:image/")
   ) {
     return trimmed;
   }
-  if (/^[A-Za-z0-9+/=\s]+$/.test(trimmed) && trimmed.length > 100) {
-    return `data:image/jpeg;base64,${trimmed.replace(/\s+/g, "")}`;
-  }
-  return null;
+  return `data:image/jpeg;base64,${trimmed}`;
 }
 
-function formatTrackTitle(rawTitle?: string): string {
-  if (!rawTitle) {
-    return "Brano senza titolo";
-  }
-  return rawTitle.replace(/^\d+\.\s*/, "").trim() || "Brano senza titolo";
-}
-
-function ReleaseCard({ release }: { release: ReleaseData }) {
-  const [imgFailed, setImgFailed] = useState(false);
-
-  const labels = release.labels ?? [];
-  const catalogNumbers = release.catalog_numbers ?? [];
-  const formats = release.formats ?? [];
-  const tracklist = release.tracklist ?? [];
-  const coverSrc = !imgFailed ? resolveCoverSrc(release.cover_blob) : null;
-
-  return (
-    <section aria-label="Dettagli release" className="release-card">
-      <div>
-        {coverSrc ? (
-          <img
-            src={coverSrc}
-            alt={`Copertina di ${release.title ?? "release"}`}
-            style={{ maxWidth: "240px", height: "auto", display: "block" }}
-            onError={() => setImgFailed(true)}
-          />
-        ) : (
-          <p>Copertina non disponibile</p>
-        )}
-      </div>
-
-      <h2>{release.title || "Titolo non disponibile"}</h2>
-      <p>
-        <strong>Artista:</strong> {release.artist || "Non disponibile"}
-      </p>
-      <p>
-        <strong>Anno:</strong> {release.year ?? "N/D"}
-      </p>
-      <p>
-        <strong>Paese:</strong> {release.country || "N/D"}
-      </p>
-      <p>
-        <strong>Barcode:</strong> {release.barcode || "N/D"}
-      </p>
-
-      <div>
-        <strong>Etichette:</strong>
-        {labels.length > 0 ? (
-          <ul>
-            {labels.map((label, index) => (
-              <li key={`${label}-${index}`}>{label || "Etichetta N/D"}</li>
-            ))}
-          </ul>
-        ) : (
-          <span> Nessuna etichetta disponibile</span>
-        )}
-      </div>
-
-      <div>
-        <strong>Numeri di catalogo:</strong>
-        {catalogNumbers.length > 0 ? (
-          <ul>
-            {catalogNumbers.map((cat, index) => (
-              <li key={`${cat}-${index}`}>{cat || "Catalogo N/D"}</li>
-            ))}
-          </ul>
-        ) : (
-          <span> Nessun numero di catalogo disponibile</span>
-        )}
-      </div>
-
-      <div>
-        <strong>Formati:</strong>
-        {formats.length > 0 ? (
-          <ul>
-            {formats.map((fmt, index) => (
-              <li key={`${fmt}-${index}`}>{fmt || "Formato N/D"}</li>
-            ))}
-          </ul>
-        ) : (
-          <span> Nessun formato disponibile</span>
-        )}
-      </div>
-
-      <div>
-        <strong>Tracklist:</strong>
-        {tracklist.length > 0 ? (
-          <ol>
-            {tracklist.map((track, index) => (
-              <li key={`${track.position ?? index}-${track.title ?? "track"}`}>
-                <span>{formatTrackTitle(track.title)}</span>
-                {track.duration ? <span> ({track.duration})</span> : null}
-              </li>
-            ))}
-          </ol>
-        ) : (
-          <p>Nessun brano presente nella tracklist.</p>
-        )}
-      </div>
-    </section>
-  );
-}
-
-export function App() {
-  const [barcode, setBarcode] = useState("");
-  const [title, setTitle] = useState("");
-  const [artist, setArtist] = useState("");
+function App() {
+  const [query, setQuery] = useState("");
   const [lookupResult, setLookupResult] = useState<LookupResponse | null>(null);
-  const [error, setError] = useState<string>("");
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>) {
-  event.preventDefault();
-  setError("");
-  setLookupResult(null);
+  const [envBUserId, setEnvBUserId] = useState("demo-user");
+  const [envBItems, setEnvBItems] = useState<Array<Record<string, unknown>>>([]);
+  const [envBScans, setEnvBScans] = useState<Array<Record<string, unknown>>>([]);
+  const [envBStatus, setEnvBStatus] = useState<string | null>(null);
+  const [envBError, setEnvBError] = useState<string | null>(null);
+  const [envBBusy, setEnvBBusy] = useState(false);
 
-  const hasBarcode = Boolean(barcode.trim());
-  const hasTitle = Boolean(title.trim());
-  const hasArtist = Boolean(artist.trim());
+  const envBApiConfigured = Boolean(getEnvBApiBaseUrl());
+  const activeUserId = envBUserId.trim();
 
-  if (!hasBarcode && !hasTitle && !hasArtist) {
-    setError("Inserisci almeno uno dei 3 campi (barcode, titolo o artista) per effettuare la ricerca.");
-    return;
-  }
-
-  setLoading(true);
-
-  try {
-    const data = await lookupRelease({ barcode, title, artist });
-    setLookupResult(data);
-  } catch (err) {
-    if (err instanceof Error && err.message.includes("400")) {
-      setError("Richiesta non valida (400): inserisci un barcode oppure titolo e/o artista.");
-    } else {
-      setError(err instanceof Error ? err.message : "Errore durante la ricerca");
+  const handleLookup = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setError("Inserisci un barcode o un titolo da cercare.");
+      return;
     }
-  } finally {
-    setLoading(false);
-  }
-}
+    setLoading(true);
+    setError(null);
+    try {
+      const isBarcode = /^[0-9 -]{6,}$/.test(trimmed); const data = await lookupRelease(isBarcode ? { barcode: trimmed } : { title: trimmed });
+      setLookupResult(data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Errore durante il lookup.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRefreshEnvB = async () => {
+    if (!activeUserId) {
+      setEnvBError("Inserisci un userId obbligatorio.");
+      return;
+    }
+    setEnvBBusy(true);
+    setEnvBError(null);
+    try {
+      const [itemsRes, scansRes] = await Promise.all([
+        listEnvBItems(activeUserId),
+        listEnvBScans(activeUserId),
+      ]);
+      setEnvBItems((itemsRes as Array<Record<string, unknown>>) ?? []);
+      setEnvBScans((scansRes as Array<Record<string, unknown>>) ?? []);
+      setEnvBStatus(
+        `Caricati ${itemsRes.length} item e ${scansRes.length} scan per ${activeUserId}.`,
+      );
+    } catch (err) {
+      setEnvBError(err instanceof Error ? err.message : "Errore caricamento Ambiente B.");
+    } finally {
+      setEnvBBusy(false);
+    }
+  };
+
+  const handleSaveEnvBItem = async () => {
+    const release = lookupResult?.release;
+    if (!release || !activeUserId) {
+      setEnvBError("Serve un risultato di lookup e un userId valido.");
+      return;
+    }
+    setEnvBBusy(true);
+    setEnvBError(null);
+    try {
+      const ref = createCollectionItemRef(activeUserId, {
+        releaseMbid: release.mbid ?? undefined,
+        title: release.title || "Titolo non disponibile",
+        artist: release.artist || "Non disponibile",
+        listType: "collection",
+        year: release.year ? String(release.year) : undefined,
+      });
+      await saveEnvBItem(ref);
+      setEnvBStatus(`Salvato in items per ${activeUserId}.`);
+      await handleRefreshEnvB();
+    } catch (err) {
+      setEnvBError(err instanceof Error ? err.message : "Errore salvataggio item.");
+    } finally {
+      setEnvBBusy(false);
+    }
+  };
+
+  const handleSaveEnvBScan = async () => {
+    const release = lookupResult?.release;
+    if (!release || !activeUserId) {
+      setEnvBError("Serve un risultato di lookup e un userId valido.");
+      return;
+    }
+    setEnvBBusy(true);
+    setEnvBError(null);
+    try {
+      const ref = createScanRecordRef(activeUserId, {
+        sourceType: release.barcode ? "barcode" : "manual",
+        rawQueryOrText: release.barcode || release.title || undefined,
+        matchedReleaseMbid: release.mbid ?? undefined,
+      });
+      await saveEnvBScan(ref);
+      setEnvBStatus(`Registrata scansione per ${activeUserId}.`);
+      await handleRefreshEnvB();
+    } catch (err) {
+      setEnvBError(err instanceof Error ? err.message : "Errore salvataggio scan.");
+    } finally {
+      setEnvBBusy(false);
+    }
+  };
+
+  const handleDeleteEnvBItem = async (id: string) => {
+    if (!activeUserId || !id) return;
+    setEnvBBusy(true);
+    setEnvBError(null);
+    try {
+      await deleteEnvBItem(activeUserId, id);
+      setEnvBStatus(`Eliminato item ${id}.`);
+      await handleRefreshEnvB();
+    } catch (err) {
+      setEnvBError(err instanceof Error ? err.message : "Errore eliminazione item.");
+    } finally {
+      setEnvBBusy(false);
+    }
+  };
+
+  const release = lookupResult?.release;
+  const coverSrc = resolveCoverSrc(release?.cover_blob);
+
   return (
     <main className="app">
       <h1>DiscOrbit</h1>
-      <p>Ricerca disco tramite barcode oppure titolo e artista.</p>
 
-      <form onSubmit={handleSubmit} className="lookup-form">
-        <label>
-          Barcode
-          <input
-            type="text"
-            value={barcode}
-            onChange={(e) => setBarcode(e.target.value)}
-            placeholder="es. 0724349691520"
-          />
-        </label>
-
-        <label>
-          Titolo
-          <input
-            type="text"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="es. OK Computer"
-          />
-        </label>
-
-        <label>
-          Artista
-          <input
-            type="text"
-            value={artist}
-            onChange={(e) => setArtist(e.target.value)}
-            placeholder="es. Radiohead"
-          />
-        </label>
-
+      <form onSubmit={handleLookup} className="lookup-form">
+        <input
+          type="text"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Barcode o titolo release..."
+        />
         <button type="submit" disabled={loading}>
-          {loading ? "Ricerca in corso..." : "Cerca disco"}
+          {loading ? "Ricerca..." : "Cerca"}
         </button>
       </form>
 
       {error && <p role="alert">{error}</p>}
 
-      {lookupResult && !lookupResult.found && (
-        <p>Nessuna release trovata per i criteri inseriti.</p>
-      )}
-
-      {lookupResult?.found && lookupResult.release && (
+      {release && (
         <>
-          <ReleaseCard
-            key={lookupResult.release.mbid ?? `${lookupResult.release.title ?? ""}-${lookupResult.release.artist ?? ""}`}
-            release={lookupResult.release}
-          />
+          <article className="release-card">
+            {coverSrc && <img src={coverSrc} alt={release.title ?? "Cover"} />}
+            <h2>{release.title || "Titolo non disponibile"}</h2>
+            <p>{release.artist || "Non disponibile"}</p>
+            {release.year && <p>{release.year}</p>}
+          </article>
+
           <section aria-label="Anteprima Ambiente B" className="env-b-preview">
-            <h3>Anteprima salvataggio Ambiente B (/userId)</h3>
+            <h3>Ambiente B (/userId)</h3>
+
+            <label>
+              userId (partition key)
+              <input
+                type="text"
+                value={envBUserId}
+                onChange={(e) => setEnvBUserId(e.target.value)}
+                placeholder="es. user-123"
+              />
+            </label>
+
+            {!envBApiConfigured && (
+              <p role="status">
+                VITE_ENV_B_API_BASE_URL non configurato: le chiamate live sono disabilitate.
+              </p>
+            )}
+
+            <div className="env-b-actions">
+              <button
+                type="button"
+                disabled={envBBusy || !envBApiConfigured || !activeUserId}
+                onClick={handleSaveEnvBItem}
+              >
+                Salva in collezione
+              </button>
+              <button
+                type="button"
+                disabled={envBBusy || !envBApiConfigured || !activeUserId}
+                onClick={handleSaveEnvBScan}
+              >
+                Registra scansione
+              </button>
+              <button
+                type="button"
+                disabled={envBBusy || !envBApiConfigured || !activeUserId}
+                onClick={handleRefreshEnvB}
+              >
+                Carica elenco
+              </button>
+            </div>
+
+            {envBStatus && <p role="status">{envBStatus}</p>}
+            {envBError && <p role="alert">{envBError}</p>}
+
+            <ul>
+              {envBItems.map((entry, idx) => {
+                const id = String(entry.id ?? idx);
+                return (
+                  <li key={id}>
+                    <span>{String(entry.title ?? id)}</span>
+                    {typeof entry.id === "string" && (
+                      <button
+                        type="button"
+                        disabled={envBBusy}
+                        onClick={() => handleDeleteEnvBItem(entry.id as string)}
+                      >
+                        Elimina
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+
             <pre>
               {JSON.stringify(
                 {
-                  scan: createScanRecordRef("demo-user", {
-                    sourceType: lookupResult.release.barcode ? "barcode" : "manual",
-                    rawQueryOrText: lookupResult.release.barcode || lookupResult.release.title || undefined,
-                    matchedReleaseMbid: lookupResult.release.mbid ?? undefined,
+                  scan: createScanRecordRef(activeUserId || "demo-user", {
+                    sourceType: release.barcode ? "barcode" : "manual",
+                    rawQueryOrText: release.barcode || release.title || undefined,
+                    matchedReleaseMbid: release.mbid ?? undefined,
                   }),
-                  item: createCollectionItemRef("demo-user", {
-                    releaseMbid: lookupResult.release.mbid ?? undefined,
-                    title: lookupResult.release.title || "Titolo non disponibile",
-                    artist: lookupResult.release.artist || "Non disponibile",
+                  item: createCollectionItemRef(activeUserId || "demo-user", {
+                    releaseMbid: release.mbid ?? undefined,
+                    title: release.title || "Titolo non disponibile",
+                    artist: release.artist || "Non disponibile",
                     listType: "collection",
-                    year: lookupResult.release.year ? String(lookupResult.release.year) : undefined,
+                    year: release.year ? String(release.year) : undefined,
                   }),
+                  scansCount: envBScans.length,
                 },
                 null,
                 2,
@@ -248,4 +279,5 @@ export function App() {
 }
 
 export default App;
+
 
