@@ -373,12 +373,19 @@ def _json_resp(payload: Dict[str, Any], status_code: int = 200) -> func.HttpResp
     )
 
 
-@app.route(route="env-b/users/{user_id}", methods=["GET", "PUT"])
+@app.route(route="env-b/users/{user_id}", methods=["GET", "PUT", "DELETE"])
 def env_b_user_profile(req: func.HttpRequest) -> func.HttpResponse:
     try:
         uid = _require_user_id(req.route_params.get("user_id"))
         container = _get_env_b_container("users")
         doc_id = f"user-{uid}"
+
+        if req.method == "DELETE":
+            try:
+                container.delete_item(item=doc_id, partition_key=uid)
+                return _json_resp({"deleted": True, "id": doc_id, "userId": uid})
+            except CosmosResourceNotFoundError:
+                return _json_resp({"error": "Utente non trovato."}, status_code=404)
 
         if req.method == "GET":
             try:
@@ -410,10 +417,21 @@ def env_b_user_profile(req: func.HttpRequest) -> func.HttpResponse:
         return _json_resp({"error": str(exc)}, status_code=500)
 
 
-@app.route(route="env-b/scans", methods=["GET", "POST"])
+@app.route(route="env-b/scans", methods=["GET", "POST", "DELETE"])
 def env_b_scans(req: func.HttpRequest) -> func.HttpResponse:
     try:
         container = _get_env_b_container("scans")
+
+        if req.method == "DELETE":
+            uid = _require_user_id(req.params.get("userId"))
+            scan_id = (req.params.get("id") or "").strip()
+            if not scan_id:
+                raise ValueError("id obbligatorio per cancellare una scansione.")
+            try:
+                container.delete_item(item=scan_id, partition_key=uid)
+                return _json_resp({"deleted": True, "id": scan_id, "userId": uid})
+            except CosmosResourceNotFoundError:
+                return _json_resp({"error": "Scansione non trovata."}, status_code=404)
 
         if req.method == "GET":
             uid = _require_user_id(req.params.get("userId"))
@@ -456,10 +474,21 @@ def env_b_scans(req: func.HttpRequest) -> func.HttpResponse:
         return _json_resp({"error": str(exc)}, status_code=500)
 
 
-@app.route(route="env-b/items", methods=["GET", "POST"])
+@app.route(route="env-b/items", methods=["GET", "POST", "DELETE"])
 def env_b_items(req: func.HttpRequest) -> func.HttpResponse:
     try:
         container = _get_env_b_container("items")
+
+        if req.method == "DELETE":
+            uid = _require_user_id(req.params.get("userId"))
+            item_id = (req.params.get("id") or "").strip()
+            if not item_id:
+                raise ValueError("id obbligatorio per cancellare un elemento.")
+            try:
+                container.delete_item(item=item_id, partition_key=uid)
+                return _json_resp({"deleted": True, "id": item_id, "userId": uid})
+            except CosmosResourceNotFoundError:
+                return _json_resp({"error": "Elemento non trovato."}, status_code=404)
 
         if req.method == "GET":
             uid = _require_user_id(req.params.get("userId"))
