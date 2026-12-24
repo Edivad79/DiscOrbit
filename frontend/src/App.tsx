@@ -1,4 +1,5 @@
 ﻿import { useState, type FormEvent } from "react";
+import { createCollectionItemRef, createScanRecordRef } from "./services/envBServices";
 import { lookupRelease, type LookupResponse, type ReleaseData } from "./services/lookupService";
 import "./App.css";
 
@@ -212,13 +213,39 @@ export function App() {
       )}
 
       {lookupResult?.found && lookupResult.release && (
-        <ReleaseCard
-          key={lookupResult.release.mbid ?? `${lookupResult.release.title ?? ""}-${lookupResult.release.artist ?? ""}`}
-          release={lookupResult.release}
-        />
+        <>
+          <ReleaseCard
+            key={lookupResult.release.mbid ?? `${lookupResult.release.title ?? ""}-${lookupResult.release.artist ?? ""}`}
+            release={lookupResult.release}
+          />
+          <section aria-label="Anteprima Ambiente B" className="env-b-preview">
+            <h3>Anteprima salvataggio Ambiente B (/userId)</h3>
+            <pre>
+              {JSON.stringify(
+                {
+                  scan: createScanRecordRef("demo-user", {
+                    sourceType: lookupResult.release.barcode ? "barcode" : "manual",
+                    rawQueryOrText: lookupResult.release.barcode || lookupResult.release.title || undefined,
+                    matchedReleaseMbid: lookupResult.release.mbid ?? undefined,
+                  }),
+                  item: createCollectionItemRef("demo-user", {
+                    releaseMbid: lookupResult.release.mbid ?? undefined,
+                    title: lookupResult.release.title || "Titolo non disponibile",
+                    artist: lookupResult.release.artist || "Non disponibile",
+                    listType: "collection",
+                    year: lookupResult.release.year ? String(lookupResult.release.year) : undefined,
+                  }),
+                },
+                null,
+                2,
+              )}
+            </pre>
+          </section>
+        </>
       )}
     </main>
   );
 }
 
 export default App;
+
