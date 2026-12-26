@@ -432,3 +432,9 @@ details > summary { cursor: pointer; font-weight: 600; color: var(--accent-cyan)
 .envb-console button:disabled { color: #cbd5e1; opacity: 0.72; cursor: not-allowed; }
 .envb-console pre { max-height: 280px; overflow: auto; }
 @media (max-width: 680px) { .release-card { grid-template-columns: 1fr; } .cover-frame, .cover-placeholder { width: 100%; max-width: 240px; } }
+
+/* High-contrast console buttons & collapsible JSON */
+.envb-console summary { cursor: pointer; color: var(--accent-cyan); font-weight: 600; margin-top: 0.65rem; user-select: none; }
+.envb-console button { color: #f8fafc !important; background: rgba(30, 41, 59, 0.96) !important; border: 1px solid rgba(125, 211, 252, 0.55) !important; }
+.envb-console button:hover:not(:disabled) { background: rgba(56, 189, 248, 0.25) !important; border-color: #7dd3fc !important; }
+.envb-console button:disabled { color: #e2e8f0 !important; background: rgba(51, 65, 85, 0.9) !important; border-color: rgba(148, 163, 184, 0.45) !important; opacity: 0.92 !important; }

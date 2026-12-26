@@ -408,7 +408,7 @@ function App() {
           </ul>
 
           {release && (
-            <pre>
+            <details className="json-details"><summary>Payload JSON (anteprima)</summary><pre>
               {JSON.stringify(
                 {
                   scan: createScanRecordRef(activeUserId || "demo-user", {
@@ -428,7 +428,7 @@ function App() {
                 null,
                 2,
               )}
-            </pre>
+            </pre></details>
           )}
         </section>
       )}
