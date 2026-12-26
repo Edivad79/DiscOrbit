@@ -227,6 +227,8 @@ function App() {
 
   const release = lookupResult?.release;
   const coverSrc = resolveCoverSrc(release?.cover_blob);
+  const [coverFailed, setCoverFailed] = useState(false);
+  useEffect(() => { setCoverFailed(false); }, [coverSrc]);
   const canRetry = Boolean(lastQuery) && errorKind !== "not_found";
 
   return (
@@ -325,7 +327,7 @@ function App() {
       {activeTab === "lookup" && release && (
         <>
           <article className="release-card">
-            {coverSrc && <img src={coverSrc} alt={release.title ?? "Cover"} />}
+            <div className="cover-frame">{coverSrc && !coverFailed ? (<img src={coverSrc} alt={release.title ?? "Cover"} onError={() => setCoverFailed(true)} />) : (<div className="cover-placeholder">Nessuna copertina</div>)}</div>
             <h2>{release.title || "Titolo non disponibile"}</h2>
             <p>{release.artist || "Non disponibile"}</p>
             {release.year && <p>{release.year}</p>}

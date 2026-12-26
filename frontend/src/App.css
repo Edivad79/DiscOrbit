@@ -421,3 +421,14 @@ pre {
 img.cover, .release-card img { aspect-ratio: 1 / 1; object-fit: cover; max-width: 240px; }
 details { margin-top: 1.25rem; background: rgba(5, 7, 14, 0.85); border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 12px; padding: 0.75rem 1rem; }
 details > summary { cursor: pointer; font-weight: 600; color: var(--accent-cyan); }
+
+/* Discogs-inspired futuristic polish */
+.release-card { display: grid; grid-template-columns: 200px 1fr; gap: 1.35rem; align-items: start; }
+.cover-frame, .cover-placeholder { width: 200px; aspect-ratio: 1 / 1; border-radius: 12px; border: 1px solid var(--border-subtle); overflow: hidden; background: rgba(7, 11, 22, 0.92); display: flex; align-items: center; justify-content: center; }
+.cover-frame img { width: 100%; height: 100%; object-fit: cover; margin: 0; border: 0; border-radius: 0; }
+.cover-placeholder { color: var(--text-secondary); font-size: 0.78rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; text-align: center; padding: 0.75rem; }
+.envb-console button { padding: 0.5rem 0.85rem; border-radius: 10px; font-family: inherit; font-size: 0.82rem; font-weight: 600; color: #f0f6ff; background: rgba(30, 41, 59, 0.92); border: 1px solid rgba(125, 211, 252, 0.35); cursor: pointer; margin-right: 0.45rem; margin-top: 0.35rem; }
+.envb-console button:hover:not(:disabled) { border-color: var(--accent-cyan); background: rgba(56, 189, 248, 0.2); }
+.envb-console button:disabled { color: #cbd5e1; opacity: 0.72; cursor: not-allowed; }
+.envb-console pre { max-height: 280px; overflow: auto; }
+@media (max-width: 680px) { .release-card { grid-template-columns: 1fr; } .cover-frame, .cover-placeholder { width: 100%; max-width: 240px; } }
