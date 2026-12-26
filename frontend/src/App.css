@@ -411,3 +411,13 @@ pre {
   font-size: 0.9rem;
   color: var(--text-secondary);
 }
+
+/* Toolbar / Header controls */
+.toolbar, .top-bar, .nav-tabs, header nav { display: flex; flex-wrap: wrap; align-items: center; gap: 0.65rem; margin: 0 0 1.35rem; padding: 0.85rem 1rem; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 14px; }
+.toolbar button, .top-bar button, .nav-tabs button, header button { padding: 0.55rem 0.95rem; border-radius: 10px; font-family: inherit; font-size: 0.85rem; font-weight: 600; color: var(--text-primary); background: rgba(15, 23, 42, 0.9); border: 1px solid rgba(148, 163, 184, 0.32); cursor: pointer; transition: border-color 0.16s ease, background-color 0.16s ease; }
+.toolbar button:hover:not(:disabled), .top-bar button:hover:not(:disabled), .nav-tabs button:hover:not(:disabled), header button:hover:not(:disabled) { border-color: var(--accent-cyan); background: rgba(56, 189, 248, 0.14); }
+.toolbar button[aria-selected="true"], .toolbar button[aria-pressed="true"], .nav-tabs button[aria-selected="true"], .nav-tabs button.active { color: #050811; background: linear-gradient(135deg, var(--accent-cyan) 0%, #7dd3fc 100%); border-color: transparent; }
+.toolbar button:disabled, .top-bar button:disabled, .nav-tabs button:disabled, header button:disabled { color: #cbd5e1; background: rgba(30, 41, 59, 0.72); border-color: rgba(148, 163, 184, 0.22); opacity: 0.78; cursor: not-allowed; }
+img.cover, .release-card img { aspect-ratio: 1 / 1; object-fit: cover; max-width: 240px; }
+details { margin-top: 1.25rem; background: rgba(5, 7, 14, 0.85); border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 12px; padding: 0.75rem 1rem; }
+details > summary { cursor: pointer; font-weight: 600; color: var(--accent-cyan); }
