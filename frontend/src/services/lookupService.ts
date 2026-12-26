@@ -1,4 +1,4 @@
-﻿import { appConfig } from "../config/env";
+import { appConfig } from "../config/env";
 
 export interface LookupParams {
   barcode?: string;
@@ -32,7 +32,29 @@ export interface LookupResponse {
   release?: ReleaseData | null;
 }
 
-export async function lookupRelease(params: LookupParams): Promise<LookupResponse> {
+export type LookupErrorKind = "not_found" | "rate_limit" | "server" | "timeout" | "network" | "http";
+
+export class LookupError extends Error {
+  readonly kind: LookupErrorKind;
+  readonly status?: number;
+
+  constructor(kind: LookupErrorKind, message: string, status?: number) {
+    super(message);
+    this.name = "LookupError";
+    this.kind = kind;
+    this.status = status;
+  }
+}
+
+export interface LookupOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export async function lookupRelease(
+  params: LookupParams,
+  options: LookupOptions = {}
+): Promise<LookupResponse> {
   const url = new URL(`${appConfig.apiBaseUrl.replace(/\/+$/, "")}/lookup`);
 
   if (params.barcode?.trim()) {
@@ -45,16 +67,61 @@ export async function lookupRelease(params: LookupParams): Promise<LookupRespons
     url.searchParams.set("artist", params.artist.trim());
   }
 
-  const response = await fetch(url.toString(), {
-    method: "GET",
-    headers: {
-      Accept: "application/json",
-    },
-  });
+  const timeoutMs = options.timeoutMs ?? 35000;
+  const controller = new AbortController();
+  let timedOut = false;
 
-  if (!response.ok) {
-    throw new Error(`Lookup failed with status ${response.status}`);
+  const timeoutId = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = () => controller.abort();
+  options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  try {
+    const response = await fetch(url.toString(), {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+      },
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      if (response.status === 404) {
+        throw new LookupError("not_found", "Nessuna release trovata per i criteri inseriti.", 404);
+      }
+      if (response.status === 429) {
+        throw new LookupError("rate_limit", "Troppe richieste in questo momento. Riprova tra qualche secondo.", 429);
+      }
+      if (response.status >= 500) {
+        throw new LookupError(
+          "server",
+          `Il servizio di ricerca ha risposto con errore (${response.status}). Riprova tra poco.`,
+          response.status
+        );
+      }
+      throw new LookupError("http", `Richiesta non riuscita (HTTP ${response.status}).`, response.status);
+    }
+
+    return (await response.json()) as LookupResponse;
+  } catch (err) {
+    if (err instanceof LookupError) {
+      throw err;
+    }
+    if (timedOut) {
+      throw new LookupError(
+        "timeout",
+        `La ricerca ha superato il limite di ${Math.round(timeoutMs / 1000)}s. Riprova o riduci i filtri.`
+      );
+    }
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new LookupError("network", "Ricerca annullata.");
+    }
+    throw new LookupError("network", "Errore di rete durante la ricerca. Controlla la connessione e riprova.");
+  } finally {
+    window.clearTimeout(timeoutId);
+    options.signal?.removeEventListener("abort", onExternalAbort);
   }
-
-  return (await response.json()) as LookupResponse;
 }
