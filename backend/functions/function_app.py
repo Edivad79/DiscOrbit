@@ -586,3 +586,40 @@ def env_b_extract_translate(req: func.HttpRequest) -> func.HttpResponse:
     except Exception as exc:
         logging.exception("Errore in env_b_extract_translate")
         return _json_resp({"error": str(exc)}, status_code=500)
+
+
+@app.route(route="covers/{*path}", methods=["GET"])
+def get_cover_blob(req: func.HttpRequest) -> func.HttpResponse:
+    raw_path = (req.route_params.get("path") or "").strip().lstrip("/")
+    if not raw_path or ".." in raw_path.split("/"):
+        return func.HttpResponse("Percorso copertina non valido.", status_code=400)
+
+    conn_str = (
+        os.getenv("BLOB_CONNECTION_STRING")
+        or os.getenv("AzureWebJobsStorage")
+        or ""
+    ).strip()
+
+    try:
+        if conn_str:
+            service = BlobServiceClient.from_connection_string(conn_str)
+        else:
+            account_url = f"https://{STORAGE_ACCOUNT_NAME}.blob.core.windows.net"
+            service = BlobServiceClient(account_url=account_url, credential=DefaultAzureCredential())
+
+        blob_client = service.get_blob_client(container=COVERS_CONTAINER_NAME, blob=raw_path)
+        props = blob_client.get_blob_properties()
+        data = blob_client.download_blob().readall()
+        content_type = (
+            (props.content_settings.content_type if props.content_settings else None)
+            or ("image/png" if raw_path.lower().endswith(".png") else "image/jpeg")
+        )
+        return func.HttpResponse(
+            body=data,
+            status_code=200,
+            mimetype=content_type,
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+    except Exception as exc:
+        logging.warning("Errore lettura copertina %s: %s", raw_path, exc)
+        return func.HttpResponse("Copertina non trovata.", status_code=404)

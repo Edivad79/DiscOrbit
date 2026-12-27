@@ -264,7 +264,7 @@ export function extractTranslateEnvB(input: {
   if (!rawText && !ocrText) {
     throw new Error("rawText o ocrText obbligatorio.");
   }
-  return envBRequest<EnvBExtractTranslateResponse>(`/env-b/extract-translate`, {
+  return envBRequest<EnvBExtractTranslateResponse>(`/extract-translate`, {
     method: "POST",
     body: JSON.stringify({
       ...(rawText ? { rawText } : {}),

@@ -1,497 +1,175 @@
-﻿import { useEffect, useRef, useState, type FormEvent } from "react";
-import {
-  createCollectionItemRef,
-  createScanRecordRef,
-  deleteEnvBItem,
-  getEnvBApiBaseUrl,
-  listEnvBItems,
-  listEnvBScans,
-  saveEnvBItem,
-  saveEnvBScan,
-  extractTranslateEnvB,
-  type EnvBExtractionResult,
-} from "./services/envBServices";
-import {
-  lookupRelease,
-  LookupError,
-  type LookupErrorKind,
-  type LookupResponse,
-} from "./services/lookupService";
+import { useState, type FormEvent } from "react";
+import { extractTranslateEnvB, type EnvBExtractionResult } from "./services/envBServices";
 import "./App.css";
 
-function resolveCoverSrc(coverBlob?: unknown): string | null {
-  if (typeof coverBlob !== "string") {
-    return null;
-  }
-  const trimmed = coverBlob.trim();
-  if (!trimmed) {
-    return null;
-  }
-  if (
-    trimmed.startsWith("http://") ||
-    trimmed.startsWith("https://") ||
-    trimmed.startsWith("data:image/")
-  ) {
-    return trimmed;
-  }
-  return `data:image/jpeg;base64,${trimmed}`;
+type TabKey = "search" | "translate" | "collection" | "tips";
+interface TrackInfo { position: string; title: string; }
+interface AlbumItem { id: string; title: string; artist: string; year: string; barcode: string; coverUrl?: string; tracks: TrackInfo[]; }
+type ExtraExtraction = EnvBExtractionResult & {
+  translatedText?: string; translated_text?: string; translated_title?: string;
+  original_title?: string; summary?: string; tracks?: Array<{ original?: string; translated?: string }>;
+};
+
+const API_BASE = "https://apim-discorbit-a.azure-api.net/api/lookup";
+function normalizeReleases(raw: unknown): AlbumItem[] {
+  const obj = (raw ?? {}) as Record<string, unknown>;
+  const list: Array<Record<string, unknown>> = [];
+  if (Array.isArray(obj.releases)) list.push(...(obj.releases as Array<Record<string, unknown>>));
+  else if (Array.isArray(obj.candidates)) list.push(...(obj.candidates as Array<Record<string, unknown>>));
+  else if (obj.release && typeof obj.release === "object") list.push(obj.release as Record<string, unknown>);
+  return list.map((r, i) => {
+    const rawTracks = Array.isArray(r.tracklist) ? r.tracklist : Array.isArray(r.tracks) ? r.tracks : [];
+    const tracks: TrackInfo[] = rawTracks.map((t, idx) => typeof t === "string"
+      ? { position: String(idx + 1), title: t }
+      : { position: String((t as Record<string, unknown>)?.position ?? idx + 1), title: String((t as Record<string, unknown>)?.title ?? "Brano") });
+    return {
+      id: String(r.mbid ?? r.id ?? `${r.artist ?? "album"}-${r.title ?? i}`),
+      title: String(r.title ?? "Titolo non disponibile"), artist: String(r.artist ?? "Autore non disponibile"),
+      year: String(r.year ?? ""), barcode: String(r.barcode ?? ""),
+      coverUrl: (() => {
+        const raw = typeof r.coverUrl === "string" ? r.coverUrl : typeof r.cover_url === "string" ? r.cover_url : "";
+        if (raw.startsWith("http")) return raw;
+        if (raw.startsWith("/api/covers/")) return `https://apim-discorbit-a.azure-api.net${raw}`;
+        const mbid = r.release_mbid || r.releaseMbid || r.mbid;
+        return typeof mbid === "string" && mbid ? `https://apim-discorbit-a.azure-api.net/api/covers/${mbid}/front.jpg` : undefined;
+      })(),
+      tracks,
+    };
+  });
 }
 
-function App() {
-  const [query, setQuery] = useState("");
-  const [lastQuery, setLastQuery] = useState("");
-  const [lookupResult, setLookupResult] = useState<LookupResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [slowNotice, setSlowNotice] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [errorKind, setErrorKind] = useState<LookupErrorKind | null>(null);
+export default function App() {
+  const [tab, setTab] = useState<TabKey>("search");
+  const [titleQuery, setTitleQuery] = useState(""); const [artistQuery, setArtistQuery] = useState(""); const [barcodeQuery, setBarcodeQuery] = useState("");
+  const [results, setResults] = useState<AlbumItem[]>([]);
+  const [selectedId, setSelectedId] = useState<string>("");
+  const [expandedTracksId, setExpandedTracksId] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [selected, setSelected] = useState<AlbumItem | null>(null);
+  const [notes, setNotes] = useState("");
+  const [originalTitle, setOriginalTitle] = useState<string | null>(null);
+  const [translatedTitle, setTranslatedTitle] = useState<string | null>(null);
+  const [italianText, setItalianText] = useState<string | null>(null);
+  const [summaryText, setSummaryText] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"translate" | "summary" | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<"lookup" | "ocr" | "archive">("lookup");
-  const [translateIt, setTranslateIt] = useState(false);
-  const [translationData, setTranslationData] = useState<EnvBExtractionResult | null>(null);
-  const [translationLoading, setTranslationLoading] = useState(false);
-  const [translationError, setTranslationError] = useState<string | null>(null);
-  const [ocrTextInput, setOcrTextInput] = useState("");
+  const lockMessage = () => setWarning("Accesso Microsoft e salvataggio in raccolta sono bloccati in questa fase.");
+  const fallbackMessage = (t: string, a: string, b: string) =>
+    t && !a && !b ? "Mi servono più informazioni, inserisci anche l'autore." : t && a && !b ? "Inserisci più informazioni, mi serve anche il barcode." : "Nessun disco trovato con questi dati.";
 
-  const abortRef = useRef<AbortController | null>(null);
-
-  const [envBUserId, setEnvBUserId] = useState("demo-user");
-  const [envBItems, setEnvBItems] = useState<Array<Record<string, unknown>>>([]);
-  const [envBScans, setEnvBScans] = useState<Array<Record<string, unknown>>>([]);
-  const [envBStatus, setEnvBStatus] = useState<string | null>(null);
-  const [envBError, setEnvBError] = useState<string | null>(null);
-  const [envBBusy, setEnvBBusy] = useState(false);
-
-    const runExtractTranslate = async (customText?: string) => {
-    const candidate = (customText ?? ocrTextInput).trim();
-    const fallbackFromLookup = lookupResult
-      ? [
-          (lookupResult as Record<string, unknown>).title,
-          (lookupResult as Record<string, unknown>).artist,
-          (lookupResult as Record<string, unknown>).year,
-          (lookupResult as Record<string, unknown>).country,
-        ]
-          .filter(Boolean)
-          .join(" - ")
-      : "";
-    const rawText = candidate || fallbackFromLookup;
-    if (!rawText) {
-      setTranslationError("Inserisci del testo o esegui prima una ricerca.");
-      return;
-    }
-    setTranslationLoading(true);
-    setTranslationError(null);
+  const runSearch = async (tVal: string, aVal: string, bVal: string) => {
+    const t = tVal.trim(), a = aVal.trim(), b = bVal.trim();
+    setNotice(null); setWarning(null);
+    if (!t && !a && !b) { setWarning("Inserisci almeno il titolo per avviare la ricerca."); return; }
+    setSearching(true);
     try {
-      const res = await extractTranslateEnvB({ rawText });
-      const extraction = res.extraction ?? (res as unknown as EnvBExtractionResult);
-      setTranslationData(extraction);
-    } catch (err) {
-      setTranslationError(err instanceof Error ? err.message : "Errore traduzione Ambiente B.");
-    } finally {
-      setTranslationLoading(false);
-    }
+      const p = new URLSearchParams();
+      if (t) p.set("title", t); if (a) p.set("artist", a); if (b) p.set("barcode", b);
+      const res = await fetch(`${API_BASE}?${p.toString()}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const parsed = normalizeReleases(await res.json());
+      if (parsed.length > 0) { setResults(parsed); setSelectedId(parsed[0].id); setNotice(parsed.length > 1 ? `Trovati ${parsed.length} risultati: scegli quello che vuoi.` : "Risultato trovato."); return; }
+      setResults([]); setWarning(fallbackMessage(t, a, b));
+    } catch { setResults([]); setWarning(fallbackMessage(t, a, b)); } finally { setSearching(false); }
   };
-  const envBApiConfigured = Boolean(getEnvBApiBaseUrl());
-  const activeUserId = envBUserId.trim();
-
-  useEffect(() => {
-    if (!loading) {
-      setSlowNotice(false);
-      return;
-    }
-    const timerId = window.setTimeout(() => {
-      setSlowNotice(true);
-    }, 2500);
-    return () => window.clearTimeout(timerId);
-  }, [loading]);
-
-  useEffect(() => {
-    return () => {
-      abortRef.current?.abort();
-    };
-  }, []);
-
-  const executeLookup = async (rawQuery: string) => {
-    const trimmed = rawQuery.trim();
-    if (!trimmed) {
-      setErrorKind(null);
-      setError("Inserisci un barcode o un titolo da cercare.");
-      return;
-    }
-
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    setLastQuery(trimmed);
-    setLoading(true);
-    setSlowNotice(false);
-    setError(null);
-    setErrorKind(null);
-
+  const onSearchSubmit = (e: FormEvent) => { e.preventDefault(); void runSearch(titleQuery, artistQuery, barcodeQuery); };
+  const goToTranslate = (album: AlbumItem) => {
+    setSelected(album); setSelectedId(album.id);
+    setNotes(`${album.artist} - ${album.title}${album.year ? ` (${album.year})` : ""} - Brani: ${album.tracks.map((tr) => tr.title).join(", ")}`);
+    setOriginalTitle(album.title); setTranslatedTitle(null); setItalianText(null); setSummaryText(null); setNotice(null); setWarning(null); setTab("translate");
+  };
+  const handleExtract = async (mode: "translate" | "summary") => {
+    setBusy(mode); setNotice(null); setWarning(null);
     try {
-      const isBarcode = /^[0-9 -]{6,}$/.test(trimmed);
-      const data = await lookupRelease(
-        isBarcode ? { barcode: trimmed } : { title: trimmed },
-        { timeoutMs: 35000, signal: controller.signal },
-      );
-      setLookupResult(data);
-      if (!data?.found && !data?.release) {
-        setErrorKind("not_found");
-        setError("Nessuna release trovata per i criteri inseriti.");
-      }
-    } catch (err) {
-      if (err instanceof LookupError) {
-        setErrorKind(err.kind);
-        setError(err.message);
+      const res = await extractTranslateEnvB({ rawText: notes, ocrText: selected ? `${selected.artist} - ${selected.title}` : "" });
+      const rawObj = (res ?? {}) as unknown as Record<string, unknown>;
+      const data = (rawObj.extraction ?? rawObj.data ?? rawObj) as ExtraExtraction;
+      const orig = String((data as Record<string, unknown>).title ?? data.original_title ?? selected?.title ?? "Titolo originale");
+      setOriginalTitle(orig);
+      if (mode === "translate") {
+        const text = data.translatedText || data.translated_text || data.liner_notes_it || data.summary_it || "";
+        const trTitle = String((data as Record<string, unknown>).titleTranslated ?? data.translated_title ?? data.tracks?.[0]?.translated ?? orig);
+        if (!text && !trTitle) { setWarning("Il backend non ha restituito una traduzione valida."); return; }
+        setTranslatedTitle(trTitle); setItalianText(text || `Traduzione del titolo: ${trTitle}`);
       } else {
-        setErrorKind("network");
-        setError(err instanceof Error ? err.message : "Errore durante il lookup.");
+        const sum = data.summary_it || data.summary || data.liner_notes_it || data.translatedText || "";
+        if (!sum) { setWarning("Il backend non ha restituito un riassunto valido."); return; }
+        setSummaryText(sum);
       }
-    } finally {
-      if (abortRef.current === controller) {
-        abortRef.current = null;
-      }
-      setLoading(false);
-    }
+    } catch (err) { setWarning(`Backend non ancora allineato (${err instanceof Error ? err.message : "Errore di rete"}).`); } finally { setBusy(null); }
   };
-
-  const handleLookup = async (e: FormEvent) => {
-    e.preventDefault();
-    await executeLookup(query);
-  };
-
-  const handleCancelLookup = () => {
-    abortRef.current?.abort();
-  };
-
-  const handleRetryLookup = async () => {
-    if (!lastQuery) return;
-    setQuery(lastQuery);
-    await executeLookup(lastQuery);
-  };
-
-  const handleRefreshEnvB = async () => {
-    if (!activeUserId) {
-      setEnvBError("Inserisci un userId obbligatorio.");
-      return;
-    }
-    setEnvBBusy(true);
-    setEnvBError(null);
-    try {
-      const [itemsRes, scansRes] = await Promise.all([
-        listEnvBItems(activeUserId),
-        listEnvBScans(activeUserId),
-      ]);
-      setEnvBItems((itemsRes as Array<Record<string, unknown>>) ?? []);
-      setEnvBScans((scansRes as Array<Record<string, unknown>>) ?? []);
-      setEnvBStatus(
-        `Caricati ${itemsRes.length} item e ${scansRes.length} scan per ${activeUserId}.`,
-      );
-    } catch (err) {
-      setEnvBError(err instanceof Error ? err.message : "Errore caricamento Ambiente B.");
-    } finally {
-      setEnvBBusy(false);
-    }
-  };
-
-  const handleSaveEnvBItem = async () => {
-    const release = lookupResult?.release;
-    if (!release || !activeUserId) {
-      setEnvBError("Serve un risultato di lookup e un userId valido.");
-      return;
-    }
-    setEnvBBusy(true);
-    setEnvBError(null);
-    try {
-      const ref = createCollectionItemRef(activeUserId, {
-        releaseMbid: release.mbid ?? undefined,
-        title: release.title || "Titolo non disponibile",
-        artist: release.artist || "Non disponibile",
-        listType: "collection",
-        year: release.year ? String(release.year) : undefined,
-      });
-      await saveEnvBItem(ref);
-      setEnvBStatus(`Salvato in items per ${activeUserId}.`);
-      await handleRefreshEnvB();
-    } catch (err) {
-      setEnvBError(err instanceof Error ? err.message : "Errore salvataggio item.");
-    } finally {
-      setEnvBBusy(false);
-    }
-  };
-
-  const handleSaveEnvBScan = async () => {
-    const release = lookupResult?.release;
-    if (!release || !activeUserId) {
-      setEnvBError("Serve un risultato di lookup e un userId valido.");
-      return;
-    }
-    setEnvBBusy(true);
-    setEnvBError(null);
-    try {
-      const ref = createScanRecordRef(activeUserId, {
-        sourceType: release.barcode ? "barcode" : "manual",
-        rawQueryOrText: release.barcode || release.title || undefined,
-        matchedReleaseMbid: release.mbid ?? undefined,
-      });
-      await saveEnvBScan(ref);
-      setEnvBStatus(`Registrata scansione per ${activeUserId}.`);
-      await handleRefreshEnvB();
-    } catch (err) {
-      setEnvBError(err instanceof Error ? err.message : "Errore salvataggio scan.");
-    } finally {
-      setEnvBBusy(false);
-    }
-  };
-
-  const handleDeleteEnvBItem = async (id: string) => {
-    if (!activeUserId || !id) return;
-    setEnvBBusy(true);
-    setEnvBError(null);
-    try {
-      await deleteEnvBItem(activeUserId, id);
-      setEnvBStatus(`Eliminato item ${id}.`);
-      await handleRefreshEnvB();
-    } catch (err) {
-      setEnvBError(err instanceof Error ? err.message : "Errore eliminazione item.");
-    } finally {
-      setEnvBBusy(false);
-    }
-  };
-
-  const release = lookupResult?.release;
-  const coverSrc = resolveCoverSrc(release?.cover_blob);
-  const [coverFailed, setCoverFailed] = useState(false);
-  useEffect(() => { setCoverFailed(false); }, [coverSrc]);
-  const canRetry = Boolean(lastQuery) && errorKind !== "not_found";
-
   return (
-    <main className="app">
-      <header className="app-header">
-        <h1>DiscOrbit</h1>
-        <nav className="phase-slots" aria-label="Sezioni e predisposizioni">
-          <button
-            type="button"
-            className={activeTab === "lookup" ? "active" : ""}
-            onClick={() => setActiveTab("lookup")}
-          >
-            Lookup
-          </button>
-          <button
-            type="button"
-            className={activeTab === "ocr" ? "active" : ""}
-            onClick={() => setActiveTab("ocr")}
-          >
-            OCR &amp; Traduzione IT
-          </button>
-          <button
-            type="button"
-            className={activeTab === "archive" ? "active" : ""}
-            onClick={() => setActiveTab("archive")}
-          >
-            Archivio
-          </button>
-          <label className="toggle-it">
-            <input
-              type="checkbox"
-              checked={translateIt}
-              onChange={(e) => {
-                const checked = e.target.checked;
-                setTranslateIt(checked);
-                if (checked) void runExtractTranslate();
-              }}
-            />
-            Traduzione IT (anteprima)
-          </label>
-          <button
-            type="button"
-            disabled
-            title="Integrazione Microsoft Entra ID prevista in Fase 6"
-          >
-            Accedi con Microsoft
-          </button>
+    <div>
+      <header className="topbar">
+        <p className="brand-sub">DiscOrbit · Catalogo musicale</p>
+        <nav className="nav-row" aria-label="Navigazione principale">
+          <button type="button" className={tab === "search" ? "nav-btn active" : "nav-btn"} onClick={() => setTab("search")}>Ricerca</button>
+          <button type="button" className={tab === "translate" ? "nav-btn active" : "nav-btn"} onClick={() => setTab("translate")}>Traduci e riassumi</button>
+          <button type="button" className={tab === "collection" ? "nav-btn active" : "nav-btn"} onClick={() => setTab("collection")}>La mia raccolta</button>
+          <button type="button" className={tab === "tips" ? "nav-btn active" : "nav-btn"} onClick={() => setTab("tips")}>Consigli</button>
+          <button type="button" className="ms-btn" aria-disabled="true" onClick={lockMessage}><span className="ms-squares" aria-hidden="true"><i /><i /><i /><i /></span>Accedi con Microsoft</button>
         </nav>
       </header>
-
-      {activeTab === "lookup" && (
-        <form onSubmit={handleLookup} className="lookup-form">
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Barcode o titolo release..."
-          />
-          <button type="submit" disabled={loading}>
-            {loading ? "Ricerca..." : "Cerca"}
-          </button>
-        </form>
-      )}
-
-      {activeTab === "ocr" && (
-        <section aria-label="Predisposizione OCR e Traduzione IT" className="slot-card">
-          <h2>OCR &amp; Traduzione IT</h2>
-          <textarea
-            rows={4}
-            value={ocrTextInput}
-            onChange={(e) => setOcrTextInput(e.target.value)}
-            placeholder="Incolla testo OCR, note di copertina o tracklist..."
-          />
-          <button
-            type="button"
-            disabled={translationLoading || !envBApiConfigured}
-            onClick={() => void runExtractTranslate()}
-          >
-            {translationLoading ? "Elaborazione..." : "Traduci e riassumi"}
-          </button>
-          {translationError && (
-            <p role="alert" className="error-text">{translationError}</p>
-          )}
-          {translationData?.summary_it && (
-            <div className="translation-result">
-              <h3>Riassunto IT</h3>
-              <p>{translationData.summary_it}</p>
-              {translationData.liner_notes_it && <p>{translationData.liner_notes_it}</p>}
+      <main className="container">
+        {tab === "search" && (
+          <section className="card">
+            <h1>Ricerca disco</h1>
+            <form onSubmit={onSearchSubmit}>
+              <div className="grid-3">
+                <div className="field"><label htmlFor="title-input">Titolo</label><input id="title-input" className="input" type="search" value={titleQuery} onChange={(e) => setTitleQuery(e.target.value)} placeholder="Es. Abbey Road" /></div>
+                <div className="field"><label htmlFor="artist-input">Autore</label><input id="artist-input" className="input" type="search" value={artistQuery} onChange={(e) => setArtistQuery(e.target.value)} placeholder="Es. The Beatles" /></div>
+                <div className="field"><label htmlFor="barcode-input">Barcode</label><input id="barcode-input" className="input" type="search" value={barcodeQuery} onChange={(e) => setBarcodeQuery(e.target.value)} placeholder="Es. 0077774644624" /></div>
+              </div>
+              <div className="actions"><button type="submit" className="btn-primary" disabled={searching}>{searching ? "Ricerca in corso..." : "Cerca"}</button></div>
+            </form>
+            <div className="chips">
+              
             </div>
-          )}
-        </section>
-      )}
-
-      {loading && (
-        <div className="status-card" role="status" data-slow={slowNotice ? "1" : "0"}>
-          <p className="status">Ricerca in corso...</p>
-          {slowNotice && (
-            <p className="status-hint">
-              Attesa prolungata: cold start o fonti esterne possono richiedere diversi secondi.
-            </p>
-          )}
-          <button type="button" onClick={handleCancelLookup}>
-            Annulla
-          </button>
-        </div>
-      )}
-
-      {error && (
-        <div className="error-banner" role="alert" data-kind={errorKind ?? "unknown"}>
-          <span>{error}</span>
-          {canRetry && (
-            <button type="button" onClick={handleRetryLookup} disabled={loading}>
-              Riprova
-            </button>
-          )}
-        </div>
-      )}
-
-      {activeTab === "lookup" && release && (
-        <>
-          <article className="release-card">
-            <div className="cover-frame">{coverSrc && !coverFailed ? (<img src={coverSrc} alt={release.title ?? "Cover"} onError={() => setCoverFailed(true)} />) : (<div className="cover-placeholder">Nessuna copertina</div>)}</div>
-            <h2>{release.title || "Titolo non disponibile"}</h2>
-            <p>{release.artist || "Non disponibile"}</p>
-            {release.year && <p>{release.year}</p>}
-            {translateIt && (
-              <p className="translation-note">
-                Anteprima IT: metadati originali preservati ({release.country || "paese N/D"}).
-              </p>
-            )}
-          </article>
-        </>
-      )}
-
-      {(activeTab === "archive" || release) && (
-        <section aria-label="Anteprima Ambiente B" className="env-b-preview">
-          <h3>Ambiente B (/userId)</h3>
-
-          <label>
-            userId (partition key)
-            <input
-              type="text"
-              value={envBUserId}
-              onChange={(e) => setEnvBUserId(e.target.value)}
-              placeholder="es. user-123"
-            />
-          </label>
-
-          {!envBApiConfigured && (
-            <p role="status">
-              VITE_ENV_B_API_BASE_URL non configurato: le chiamate live sono disabilitate.
-            </p>
-          )}
-
-          <div className="env-b-actions">
-            <button
-              type="button"
-              disabled={envBBusy || !envBApiConfigured || !activeUserId || !release}
-              onClick={handleSaveEnvBItem}
-            >
-              Salva in collezione
-            </button>
-            <button
-              type="button"
-              disabled={envBBusy || !envBApiConfigured || !activeUserId || !release}
-              onClick={handleSaveEnvBScan}
-            >
-              Registra scansione
-            </button>
-            <button
-              type="button"
-              disabled={envBBusy || !envBApiConfigured || !activeUserId}
-              onClick={handleRefreshEnvB}
-            >
-              Carica elenco
-            </button>
-          </div>
-
-          {envBStatus && <p role="status">{envBStatus}</p>}
-          {envBError && <p role="alert">{envBError}</p>}
-
-          <ul>
-            {envBItems.map((entry, idx) => {
-              const id = String(entry.id ?? idx);
-              return (
-                <li key={id}>
-                  <span>{String(entry.title ?? id)}</span>
-                  {typeof entry.id === "string" && (
-                    <button
-                      type="button"
-                      disabled={envBBusy}
-                      onClick={() => handleDeleteEnvBItem(entry.id as string)}
-                    >
-                      Elimina
-                    </button>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-
-          {release && (
-            <details className="json-details"><summary>Payload JSON (anteprima)</summary><pre>
-              {JSON.stringify(
-                {
-                  scan: createScanRecordRef(activeUserId || "demo-user", {
-                    sourceType: release.barcode ? "barcode" : "manual",
-                    rawQueryOrText: release.barcode || release.title || undefined,
-                    matchedReleaseMbid: release.mbid ?? undefined,
-                  }),
-                  item: createCollectionItemRef(activeUserId || "demo-user", {
-                    releaseMbid: release.mbid ?? undefined,
-                    title: release.title || "Titolo non disponibile",
-                    artist: release.artist || "Non disponibile",
-                    listType: "collection",
-                    year: release.year ? String(release.year) : undefined,
-                  }),
-                  scansCount: envBScans.length,
-                },
-                null,
-                2,
-              )}
-            </pre></details>
-          )}
-        </section>
-      )}
-    </main>
+            {warning && <p className="warn" role="alert">{warning}</p>}
+            {notice && <p className="notice">{notice}</p>}
+            <ul className="album-list">
+              {results.map((item) => {
+                const isSelected = selectedId === item.id, isOpen = expandedTracksId === item.id;
+                return (
+                  <li key={item.id} className={isSelected ? "album-card selected" : "album-card"} onClick={() => setSelectedId(item.id)}>
+                    <div className="cover-box" aria-hidden="true">{item.coverUrl ? <img src={item.coverUrl} alt="" /> : <span>{item.title}</span>}</div>
+                    <div>
+                      <h2 style={{ margin: 0, fontSize: "1.2rem" }}>{item.title}</h2>
+                      <div className="album-meta">{item.artist}{item.year ? ` · ${item.year}` : ""}{item.barcode ? ` · Barcode: ${item.barcode}` : ""}</div>
+                      <div className="actions">
+                        <button type="button" className="btn-secondary" onClick={(e) => { e.stopPropagation(); setExpandedTracksId(isOpen ? null : item.id); }}>{isOpen ? "Nascondi brani" : "Visualizza brani"}</button>
+                        <button type="button" className="btn-primary" onClick={(e) => { e.stopPropagation(); goToTranslate(item); }}>Vai a traduci e riassumi</button>
+                        <button type="button" className="btn-locked" aria-disabled="true" onClick={(e) => { e.stopPropagation(); lockMessage(); }}>Salva (bloccato)</button>
+                      </div>
+                      {isOpen && <div className="box-card"><strong>Brani dell&apos;album ({item.tracks.length})</strong><ol className="track-list">{item.tracks.map((tr, i) => <li key={`${item.id}-t-${i}`}>{tr.position}. {tr.title}</li>)}</ol></div>}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+        {tab === "translate" && (
+          <section className="card">
+            <h1>Traduci e riassumi</h1>
+            <p className="album-meta" style={{ fontSize: "1rem", color: "#bae6fd" }}>Album selezionato: <strong>{selected?.title ?? "Nessun album"}</strong>{selected ? ` — ${selected.artist}` : ""}</p>
+            <textarea className="notes-box" rows={5} value={notes} onChange={(e) => setNotes(e.target.value)} aria-label="Testo o brani dell'album" />
+            <div className="actions">
+              <button type="button" className="btn-primary" disabled={busy !== null} onClick={() => void handleExtract("translate")}>{busy === "translate" ? "Traduco..." : "Traduci"}</button>
+              <button type="button" className="btn-secondary" disabled={busy !== null} onClick={() => void handleExtract("summary")}>{busy === "summary" ? "Preparo..." : "Riassumi"}</button>
+              <button type="button" className="btn-secondary" onClick={() => setTab("search")}>Torna alla ricerca</button>
+            </div>
+            {warning && <p className="warn" role="alert">{warning}</p>}
+            {notice && <p className="notice">{notice}</p>}
+            {(originalTitle || translatedTitle || italianText) && <article className="box-card"><h3>Traduzione</h3>{originalTitle && <p><strong>Titolo originale:</strong> {originalTitle}</p>}{translatedTitle && <p><strong>Titolo tradotto:</strong> {translatedTitle}</p>}{italianText && <p>{italianText}</p>}</article>}
+            {summaryText && <article className="box-card"><h3>Riassunto</h3><p>{summaryText}</p></article>}
+          </section>
+        )}
+        {tab === "collection" && <section className="card"><h1>La mia raccolta</h1><p className="warn">La raccolta è bloccata in questa fase: l&apos;accesso Microsoft sarà attivo nella fase successiva.</p></section>}
+        {tab === "tips" && <section className="card"><h1>Consigli</h1><ul className="track-list"><li>Cerca per <strong>Titolo</strong>; se serve, aggiungi <strong>Autore</strong> e poi <strong>Barcode</strong>.</li><li>Usa <strong>Visualizza brani</strong> per leggere la tracklist, poi <strong>Vai a traduci e riassumi</strong>.</li><li><strong>Salva</strong> e <strong>Accedi con Microsoft</strong> restano bloccati fino alla fase successiva.</li></ul></section>}
+      </main>
+    </div>
   );
 }
-
-export default App;
