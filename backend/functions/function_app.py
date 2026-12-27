@@ -536,3 +536,53 @@ def env_b_items(req: func.HttpRequest) -> func.HttpResponse:
     except Exception as exc:
         logging.exception("Errore in env_b_items")
         return _json_resp({"error": str(exc)}, status_code=500)
+
+def _extract_and_translate_with_openai(raw_text: str, artist_hint: str = "", title_hint: str = "") -> Dict[str, Any]:
+    endpoint = (os.environ.get("AZURE_OPENAI_ENDPOINT") or "").strip().rstrip("/")
+    deployment = (os.environ.get("AZURE_OPENAI_DEPLOYMENT") or "gpt-4-1-mini").strip()
+    api_version = (os.environ.get("AZURE_OPENAI_API_VERSION") or "2024-12-01-preview").strip()
+    if not endpoint:
+        raise RuntimeError("AZURE_OPENAI_ENDPOINT non configurato.")
+    credential = DefaultAzureCredential()
+    token = credential.get_token("https://cognitiveservices.azure.com/.default").token
+    url = f"{endpoint}/openai/deployments/{deployment}/chat/completions?api-version={api_version}"
+    system_prompt = (
+        "Sei un assistente discografico. Dato un testo OCR o note di copertina, "
+        "restituisci ESCLUSIVAMENTE un JSON valido con: artist, title, year, format, "
+        "edition, tracklist (lista stringhe), liner_notes_it, summary_it."
+    )
+    payload = {
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps({"artist_hint": artist_hint or None, "title_hint": title_hint or None, "ocr_or_notes": raw_text}, ensure_ascii=False)},
+        ],
+        "temperature": 0.2,
+        "response_format": {"type": "json_object"},
+    }
+    resp = requests.post(url, headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, json=payload, timeout=45)
+    resp.raise_for_status()
+    return json.loads(resp.json()["choices"][0]["message"]["content"])
+
+@app.route(route="env-b/extract-translate", methods=["POST"])
+def env_b_extract_translate(req: func.HttpRequest) -> func.HttpResponse:
+    try:
+        body = req.get_json()
+        raw_text = (body.get("rawText") or body.get("ocrText") or "").strip()
+        if not raw_text:
+            return _json_resp({"error": "rawText o ocrText obbligatorio."}, status_code=400)
+        extracted = _extract_and_translate_with_openai(
+            raw_text,
+            artist_hint=(body.get("artist") or "").strip(),
+            title_hint=(body.get("title") or "").strip(),
+        )
+        return _json_resp({"extraction": extracted}, status_code=200)
+    except ValueError as exc:
+        return _json_resp({"error": f"JSON non valido: {exc}"}, status_code=400)
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else 502
+        detail = exc.response.text[:400] if exc.response is not None else str(exc)
+        logging.exception("Errore HTTP Azure OpenAI in env_b_extract_translate")
+        return _json_resp({"error": f"OpenAI HTTP {status}: {detail}"}, status_code=502)
+    except Exception as exc:
+        logging.exception("Errore in env_b_extract_translate")
+        return _json_resp({"error": str(exc)}, status_code=500)
