@@ -240,3 +240,35 @@ export function upsertEnvBUser(ref: CosmosDocumentRef<EnvBUserProfilePayload>) {
     body: JSON.stringify({ id: ref.id, ...ref.payload }),
   });
 }
+export interface EnvBExtractionResult {
+  artist?: string | null;
+  title?: string | null;
+  year?: string | number | null;
+  format?: string | null;
+  edition?: string | null;
+  tracklist?: string[];
+  liner_notes_it?: string;
+  summary_it?: string;
+}
+
+export interface EnvBExtractTranslateResponse {
+  extraction?: EnvBExtractionResult;
+}
+
+export function extractTranslateEnvB(input: {
+  rawText?: string;
+  ocrText?: string;
+}) {
+  const rawText = input.rawText?.trim();
+  const ocrText = input.ocrText?.trim();
+  if (!rawText && !ocrText) {
+    throw new Error("rawText o ocrText obbligatorio.");
+  }
+  return envBRequest<EnvBExtractTranslateResponse>(`/env-b/extract-translate`, {
+    method: "POST",
+    body: JSON.stringify({
+      ...(rawText ? { rawText } : {}),
+      ...(ocrText ? { ocrText } : {}),
+    }),
+  });
+}

@@ -8,6 +8,8 @@ import {
   listEnvBScans,
   saveEnvBItem,
   saveEnvBScan,
+  extractTranslateEnvB,
+  type EnvBExtractionResult,
 } from "./services/envBServices";
 import {
   lookupRelease,
@@ -46,6 +48,10 @@ function App() {
 
   const [activeTab, setActiveTab] = useState<"lookup" | "ocr" | "archive">("lookup");
   const [translateIt, setTranslateIt] = useState(false);
+  const [translationData, setTranslationData] = useState<EnvBExtractionResult | null>(null);
+  const [translationLoading, setTranslationLoading] = useState(false);
+  const [translationError, setTranslationError] = useState<string | null>(null);
+  const [ocrTextInput, setOcrTextInput] = useState("");
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -56,6 +62,35 @@ function App() {
   const [envBError, setEnvBError] = useState<string | null>(null);
   const [envBBusy, setEnvBBusy] = useState(false);
 
+    const runExtractTranslate = async (customText?: string) => {
+    const candidate = (customText ?? ocrTextInput).trim();
+    const fallbackFromLookup = lookupResult
+      ? [
+          (lookupResult as Record<string, unknown>).title,
+          (lookupResult as Record<string, unknown>).artist,
+          (lookupResult as Record<string, unknown>).year,
+          (lookupResult as Record<string, unknown>).country,
+        ]
+          .filter(Boolean)
+          .join(" - ")
+      : "";
+    const rawText = candidate || fallbackFromLookup;
+    if (!rawText) {
+      setTranslationError("Inserisci del testo o esegui prima una ricerca.");
+      return;
+    }
+    setTranslationLoading(true);
+    setTranslationError(null);
+    try {
+      const res = await extractTranslateEnvB({ rawText });
+      const extraction = res.extraction ?? (res as unknown as EnvBExtractionResult);
+      setTranslationData(extraction);
+    } catch (err) {
+      setTranslationError(err instanceof Error ? err.message : "Errore traduzione Ambiente B.");
+    } finally {
+      setTranslationLoading(false);
+    }
+  };
   const envBApiConfigured = Boolean(getEnvBApiBaseUrl());
   const activeUserId = envBUserId.trim();
 
@@ -261,7 +296,11 @@ function App() {
             <input
               type="checkbox"
               checked={translateIt}
-              onChange={(e) => setTranslateIt(e.target.checked)}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setTranslateIt(checked);
+                if (checked) void runExtractTranslate();
+              }}
             />
             Traduzione IT (anteprima)
           </label>
@@ -292,10 +331,29 @@ function App() {
       {activeTab === "ocr" && (
         <section aria-label="Predisposizione OCR e Traduzione IT" className="slot-card">
           <h2>OCR &amp; Traduzione IT</h2>
-          <p role="status">
-            Slot predisposto per scansione etichetta/copertina e traduzione note.
-            {translateIt ? " Modalita anteprima IT attiva." : ""}
-          </p>
+          <textarea
+            rows={4}
+            value={ocrTextInput}
+            onChange={(e) => setOcrTextInput(e.target.value)}
+            placeholder="Incolla testo OCR, note di copertina o tracklist..."
+          />
+          <button
+            type="button"
+            disabled={translationLoading || !envBApiConfigured}
+            onClick={() => void runExtractTranslate()}
+          >
+            {translationLoading ? "Elaborazione..." : "Traduci e riassumi"}
+          </button>
+          {translationError && (
+            <p role="alert" className="error-text">{translationError}</p>
+          )}
+          {translationData?.summary_it && (
+            <div className="translation-result">
+              <h3>Riassunto IT</h3>
+              <p>{translationData.summary_it}</p>
+              {translationData.liner_notes_it && <p>{translationData.liner_notes_it}</p>}
+            </div>
+          )}
         </section>
       )}
 
