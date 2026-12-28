@@ -829,17 +829,69 @@ def _translator_translate_batch(texts):
 
 
 def _build_album_summary_fallback(artist: str, title: str, raw_text: str, tracks):
+    artist_clean = (artist or "").strip()
+    title_clean = (title or "").strip()
+    raw_clean = (raw_text or "").strip()
+    tracks_clean = [t.strip() for t in (tracks or []) if str(t).strip()]
+
+    artist_it = artist_clean
+    title_it = title_clean
+    raw_it = raw_clean
+    tracks_it = tracks_clean
+
+    try:
+        to_tr = []
+        idx_map = {}
+        if artist_clean:
+            idx_map["artist"] = len(to_tr)
+            to_tr.append(artist_clean)
+        if title_clean:
+            idx_map["title"] = len(to_tr)
+            to_tr.append(title_clean)
+        if raw_clean and not tracks_clean:
+            idx_map["raw"] = len(to_tr)
+            to_tr.append(raw_clean[:600])
+        track_start = len(to_tr)
+        if tracks_clean:
+            to_tr.extend(tracks_clean[:8])
+
+        if to_tr:
+            tr_res = _translator_translate_batch(to_tr)
+            if "artist" in idx_map and tr_res[idx_map["artist"]].get("translated"):
+                artist_it = tr_res[idx_map["artist"]]["translated"]
+            if "title" in idx_map and tr_res[idx_map["title"]].get("translated"):
+                title_it = tr_res[idx_map["title"]]["translated"]
+            if "raw" in idx_map and tr_res[idx_map["raw"]].get("translated"):
+                raw_it = tr_res[idx_map["raw"]]["translated"]
+            if tracks_clean:
+                translated_slice = tr_res[track_start:]
+                tracks_it = [
+                    (translated_slice[i].get("translated") or tracks_clean[i])
+                    for i in range(min(len(tracks_clean), 8))
+                ]
+    except Exception:
+        logging.warning("Fallback summary: traduzione Translator non disponibile, uso testo originale.")
+
     parts = []
-    header = f"{title} di {artist}".strip(" di")
-    if header:
-        parts.append(f"{header} è una pubblicazione discografica.")
-    if tracks:
-        preview = ", ".join(tracks[:6])
-        parts.append(f"La tracklist include brani come: {preview}.")
-    if raw_text and not tracks:
-        parts.append(f"Dettagli disponibili: {raw_text[:260]}.")
-    parts.append("Nota: riassunto generato in modalità base perché AZURE_OPENAI_ENDPOINT non è configurato.")
-    return " ".join(parts)
+    if title_it and artist_it and title_it.lower() != artist_it.lower():
+        orig_note = f" (originale: {title_clean} — {artist_clean})" if (title_clean != title_it or artist_clean != artist_it) else ""
+        parts.append(f"Scheda sintetica: «{title_it}» di {artist_it}{orig_note}.")
+    elif title_it or artist_it:
+        main = title_it or artist_it
+        orig_main = title_clean or artist_clean
+        orig_note = f" (originale: {orig_main})" if orig_main and orig_main != main else ""
+        parts.append(f"Scheda sintetica: {main}{orig_note}.")
+
+    if tracks_it:
+        preview = ", ".join(tracks_it[:6])
+        parts.append(f"Tracklist in sintesi: {preview}.")
+    elif raw_it:
+        snippet = raw_it[:320].rstrip()
+        if len(raw_it) > 320:
+            snippet += "…"
+        parts.append(f"Contenuto tradotto/estratto: {snippet}")
+
+    return " ".join(parts).strip()
 
 @app.route(route="env-b/extract-translate", methods=["POST"])
 def env_b_extract_translate(req: func.HttpRequest) -> func.HttpResponse:
@@ -876,7 +928,7 @@ def env_b_extract_translate(req: func.HttpRequest) -> func.HttpResponse:
             summary_it = _build_album_summary_fallback(artist_orig, title_orig, raw_text, tracks_orig)
             return _json_resp({
                 "mode": "summary",
-                "already_italian": True,
+                "already_italian": False,
                 "summary_it": summary_it,
                 "extraction": {
                     "artist": artist_orig,
