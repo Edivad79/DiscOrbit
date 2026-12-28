@@ -230,6 +230,10 @@ export default function App() {
 }
 
 const handleExtract = async (mode: "translate" | "summary") => {
+      if (!selected) {
+        setWarning("Seleziona prima un album dalla Ricerca per tradurre o riassumere.");
+        return;
+      }
       setBusy(mode); setNotice(null); setWarning(null);
       try {
         const res = await extractTranslateEnvB({
@@ -385,10 +389,14 @@ const handleExtract = async (mode: "translate" | "summary") => {
           <section className="card">
             <h1>Traduci e riassumi</h1>
             <p className="album-meta" style={{ fontSize: "1rem", color: "#bae6fd" }}>Album selezionato: <strong>{selected?.title ?? "Nessun album"}</strong>{selected ? ` — ${selected.artist}` : ""}</p>
-            <textarea className="notes-box" rows={5} value={notes} onChange={(e) => setNotes(e.target.value)} aria-label="Testo o brani dell'album" />
+            {!selected ? (
+              <p className="warn" role="alert">Seleziona prima un album dalla Ricerca per usare Traduci e riassumi.</p>
+            ) : (
+              <textarea className="notes-box" rows={5} value={notes} readOnly aria-readonly="true" aria-label="Testo o brani dell'album selezionato" />
+            )}
             <div className="actions">
-              <button type="button" className="btn-primary" disabled={busy !== null} onClick={() => void handleExtract("translate")}>{busy === "translate" ? "Traduco..." : "Traduci"}</button>
-              <button type="button" className="btn-secondary" disabled={busy !== null} onClick={() => void handleExtract("summary")}>{busy === "summary" ? "Preparo..." : "Riassumi"}</button>
+              <button type="button" className="btn-primary" disabled={busy !== null || !selected} onClick={() => void handleExtract("translate")}>{busy === "translate" ? "Traduco..." : "Traduci"}</button>
+              <button type="button" className="btn-secondary" disabled={busy !== null || !selected} onClick={() => void handleExtract("summary")}>{busy === "summary" ? "Preparo..." : "Riassumi"}</button>
               <button type="button" className="btn-secondary" onClick={() => setTab("search")}>Torna alla ricerca</button>
             </div>
             {warning && <p className="warn" role="alert">{warning}</p>}
