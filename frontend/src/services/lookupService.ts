@@ -14,6 +14,7 @@ export interface TrackItem {
 
 export interface ReleaseData {
   mbid?: string;
+  release_group_id?: string;
   title?: string;
   artist?: string;
   date?: string;
@@ -29,7 +30,11 @@ export interface ReleaseData {
 
 export interface LookupResponse {
   found?: boolean;
+  match_mode?: string;
+  suggestion_message?: string | null;
+  suggested_artist?: string | null;
   release?: ReleaseData | null;
+  candidates?: ReleaseData[];
 }
 
 export type LookupErrorKind = "not_found" | "rate_limit" | "server" | "timeout" | "network" | "http";

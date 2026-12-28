@@ -38,6 +38,17 @@ function normalizeReleases(raw: unknown): AlbumItem[] {
   });
 }
 
+function formatTrackLabel(position: string | number | undefined, title: string, fallbackIndex: number): string {
+  const cleanTitle = title.replace(/^\s*\d+[.):\-–—]?\s*/, "").trim();
+  const posStr = String(position ?? fallbackIndex + 1).trim();
+  const cleanPos = posStr.replace(/\.$/, "");
+  if (!cleanPos) return cleanTitle || title;
+  if (cleanTitle.toLowerCase().startsWith(cleanPos.toLowerCase() + " ") || cleanTitle.toLowerCase().startsWith(cleanPos.toLowerCase() + ".")) {
+    return cleanTitle;
+  }
+  return `${cleanPos}. ${cleanTitle}`;
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabKey>("search");
   const [titleQuery, setTitleQuery] = useState(""); const [artistQuery, setArtistQuery] = useState(""); const [barcodeQuery, setBarcodeQuery] = useState("");
@@ -124,9 +135,23 @@ export default function App() {
               </div>
               <div className="actions"><button type="submit" className="btn-primary" disabled={searching}>{searching ? "Ricerca in corso..." : "Cerca"}</button></div>
             </form>
-            <div className="chips">
-              
-            </div>
+            {results.length > 1 && (
+              <div className="chips" aria-label="Filtri rapidi per anno">
+                {Array.from(new Set(results.map((r) => r.year).filter(Boolean))).map((yr) => (
+                  <button
+                    key={yr}
+                    type="button"
+                    className={selected?.year === yr ? "chip active" : "chip"}
+                    onClick={() => {
+                      const match = results.find((r) => r.year === yr);
+                      if (match) setSelectedId(match.id);
+                    }}
+                  >
+                    {yr}
+                  </button>
+                ))}
+              </div>
+            )}
             {warning && <p className="warn" role="alert">{warning}</p>}
             {notice && <p className="notice">{notice}</p>}
             <ul className="album-list">
@@ -143,7 +168,7 @@ export default function App() {
                         <button type="button" className="btn-primary" onClick={(e) => { e.stopPropagation(); goToTranslate(item); }}>Vai a traduci e riassumi</button>
                         <button type="button" className="btn-locked" aria-disabled="true" onClick={(e) => { e.stopPropagation(); lockMessage(); }}>Salva (bloccato)</button>
                       </div>
-                      {isOpen && <div className="box-card"><strong>Brani dell&apos;album ({item.tracks.length})</strong><ol className="track-list">{item.tracks.map((tr, i) => <li key={`${item.id}-t-${i}`}>{tr.position}. {tr.title}</li>)}</ol></div>}
+                      {isOpen && <div className="box-card"><strong>Brani dell&apos;album ({item.tracks.length})</strong><ol className="track-list">{item.tracks.map((tr, i) => <li key={`${item.id}-t-${i}`}>{formatTrackLabel(tr.position, tr.title, i)}</li>)}</ol></div>}
                     </div>
                   </li>
                 );
