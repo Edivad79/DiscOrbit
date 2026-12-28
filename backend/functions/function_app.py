@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -68,6 +69,112 @@ def _save_release_to_cosmos(doc_id: str, release_payload: Dict[str, Any]) -> Non
 
 
 
+
+_LOOKUP_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
+_LOOKUP_CACHE_TTL_SEC = 600.0
+
+def _cache_get(key: str) -> Optional[Dict[str, Any]]:
+    item = _LOOKUP_CACHE.get(key)
+    if not item:
+        return None
+    ts, payload = item
+    if time.monotonic() - ts > _LOOKUP_CACHE_TTL_SEC:
+        _LOOKUP_CACHE.pop(key, None)
+        return None
+    return payload
+
+def _cache_set(key: str, payload: Dict[str, Any]) -> None:
+    if len(_LOOKUP_CACHE) > 512:
+        oldest_key = next(iter(_LOOKUP_CACHE))
+        _LOOKUP_CACHE.pop(oldest_key, None)
+    _LOOKUP_CACHE[key] = (time.monotonic(), payload)
+
+def _itunes_fallback_lookup(title: str, artist: str) -> Optional[Dict[str, Any]]:
+    term = " ".join(p for p in (artist, title) if p).strip()
+    if not term:
+        return None
+    try:
+        resp = requests.get(
+            "https://itunes.apple.com/search",
+            params={"term": term, "entity": "album", "limit": 5},
+            timeout=5,
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+        if not results:
+            return None
+        top = results[0]
+        cover = (top.get("artworkUrl100") or "").replace("100x100bb", "600x600bb") or None
+        return {
+            "id": str(top.get("collectionId") or ""),
+            "title": top.get("collectionName") or title,
+            "artist": top.get("artistName") or artist,
+            "year": (top.get("releaseDate") or "")[:4] or None,
+            "coverUrl": cover,
+            "source": "itunes",
+            "tracks": [],
+        }
+    except Exception as exc:
+        logging.warning("Fallback iTunes fallito: %s", exc)
+        return None
+
+
+def _itunes_barcode_lookup(barcode: str) -> Optional[Dict[str, Any]]:
+    clean = "".join(ch for ch in barcode if ch.isdigit())
+    if not clean:
+        return None
+    try:
+        resp = requests.get(
+            "https://itunes.apple.com/lookup",
+            params={"upc": clean, "entity": "album"},
+            timeout=5,
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+        albums = [r for r in results if r.get("wrapperType") == "collection" or r.get("collectionType") == "Album"]
+        top = albums[0] if albums else (results[0] if results else None)
+        if not top:
+            return None
+        cover = (top.get("artworkUrl100") or "").replace("100x100bb", "600x600bb") or None
+        return {
+            "id": str(top.get("collectionId") or ""),
+            "title": top.get("collectionName") or "",
+            "artist": top.get("artistName") or "",
+            "year": (top.get("releaseDate") or "")[:4] or None,
+            "barcode": clean,
+            "coverUrl": cover,
+            "source": "itunes_upc",
+            "tracks": [],
+        }
+    except Exception as exc:
+        logging.warning("Fallback iTunes barcode fallito per %s: %s", clean, exc)
+        return None
+
+
+def _dedupe_candidates(items):
+    seen = set()
+    out = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        artist = str(item.get("artist") or "").strip()
+        year = str(item.get("year") or "").strip()
+        key = f"{title.lower()}|{artist.lower()}|{year}"
+        if not title or key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "id": str(item.get("id") or item.get("mbid") or key),
+            "title": title,
+            "artist": artist or "Autore non disponibile",
+            "year": year,
+            "barcode": str(item.get("barcode") or ""),
+            "coverUrl": item.get("coverUrl") or item.get("cover_url"),
+            "tracks": item.get("tracks") if isinstance(item.get("tracks"), list) else [],
+        })
+    return out[:8]
+
 def _musicbrainz_get(endpoint: str, params: Dict[str, Any]) -> Dict[str, Any]:
     """Esegue una GET verso MusicBrainz rispettando User-Agent, rate limit (1 req/s) e retry su 503/429."""
     global _last_mb_request_ts
@@ -79,12 +186,12 @@ def _musicbrainz_get(endpoint: str, params: Dict[str, Any]) -> Dict[str, Any]:
     }
 
     last_resp = None
-    for attempt in range(4):
+    for attempt in range(2):
         with _mb_rate_lock:
             elapsed = time.monotonic() - _last_mb_request_ts
             if elapsed < 1.2:
                 time.sleep(1.2 - elapsed)
-            response = requests.get(url, params=query_params, headers=headers, timeout=15)
+            response = requests.get(url, params=query_params, headers=headers, timeout=3.5)
             _last_mb_request_ts = time.monotonic()
 
         last_resp = response
@@ -107,7 +214,7 @@ def _fetch_and_store_cover(mbid: str) -> Optional[str]:
     headers = {"User-Agent": USER_AGENT}
 
     try:
-        img_resp = requests.get(caa_url, headers=headers, timeout=15, allow_redirects=True)
+        img_resp = requests.get(caa_url, headers=headers, timeout=3.5, allow_redirects=True)
         if img_resp.status_code == 404:
             return None
         img_resp.raise_for_status()
@@ -197,14 +304,51 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
     title = (req.params.get("title") or "").strip()
     artist = (req.params.get("artist") or "").strip()
 
-    if not barcode and not title:
+    if not barcode and not title and not artist:
         return func.HttpResponse(
             json.dumps(
                 {
-                    "error": "Specifica almeno il parametro 'barcode' oppure 'title' (con opzionale 'artist')."
-                }
+                    "found": False,
+                    "error": "Specifica almeno 'barcode', 'title' oppure 'artist'.",
+                },
+                ensure_ascii=False,
             ),
             status_code=400,
+            mimetype="application/json",
+        )
+
+    if not barcode and not title and artist:
+        try:
+            mb_art = _musicbrainz_get("release", {"query": f'artist:"{artist}"', "limit": 8})
+            cands = []
+            for r in mb_art.get("releases") or []:
+                art_name = ""
+                ac = r.get("artist-credit") or []
+                if ac and isinstance(ac, list):
+                    art_name = ac[0].get("name") or ""
+                cands.append({
+                    "id": r.get("id") or "",
+                    "title": r.get("title") or "",
+                    "artist": art_name or artist,
+                    "year": (r.get("date") or "")[:4],
+                    "barcode": r.get("barcode") or "",
+                    "source": "musicbrainz",
+                })
+            cands = _dedupe_candidates(cands)[:8]
+        except Exception:
+            cands = []
+        return func.HttpResponse(
+            json.dumps(
+                {
+                    "found": False,
+                    "match_mode": "artist_candidates",
+                    "release": None,
+                    "versions": [],
+                    "candidates": cands,
+                },
+                ensure_ascii=False,
+            ),
+            status_code=200 if cands else 404,
             mimetype="application/json",
         )
 
@@ -217,7 +361,57 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
                 query_parts.append(f'artist:"{artist}"')
             query = " AND ".join(query_parts)
 
-        search_res = _musicbrainz_get("release", {"query": query, "limit": 5})
+        cache_key = f"{barcode.lower()}|{title.lower()}|{artist.lower()}"
+        cached_query = _cache_get(cache_key)
+        if cached_query is not None:
+            return func.HttpResponse(
+                json.dumps({**cached_query, "cache": "memory"}, ensure_ascii=False),
+                status_code=200,
+                mimetype="application/json",
+            )
+        try:
+            search_res = _musicbrainz_get("release", {"query": query, "limit": 5})
+        except Exception as mb_err:
+            logging.warning("MusicBrainz lookup fallito, provo fallback iTunes: %s", mb_err)
+            fallback = _itunes_fallback_lookup(title, artist)
+            if fallback:
+                payload = {"found": True, "match_mode": "fallback_itunes", "release": fallback, "versions": [], "candidates": []}
+                _cache_set(cache_key, payload)
+                return func.HttpResponse(json.dumps(payload, ensure_ascii=False), status_code=200, mimetype="application/json")
+            if barcode:
+                fb_upc = _itunes_barcode_lookup(barcode)
+                if fb_upc:
+                    payload = {
+                        "found": True,
+                        "match_mode": "fallback_itunes",
+                        "release": fb_upc,
+                        "versions": [],
+                        "candidates": [fb_upc],
+                    }
+                    _cache_set(cache_key, payload)
+                    return func.HttpResponse(json.dumps(payload, ensure_ascii=False), status_code=200, mimetype="application/json")
+            if barcode:
+                return func.HttpResponse(
+                    json.dumps(
+                        {
+                            "found": False,
+                            "match_mode": "barcode_not_found",
+                            "release": None,
+                            "versions": [],
+                            "candidates": [],
+                            "error": "Barcode non trovato su MusicBrainz o iTunes.",
+                            "detail": str(mb_err)[:200],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    status_code=404,
+                    mimetype="application/json",
+                )
+            return func.HttpResponse(
+                json.dumps({"found": False, "error": "Ricerca temporaneamente lenta o non disponibile.", "detail": str(mb_err)[:200]}, ensure_ascii=False),
+                status_code=503,
+                mimetype="application/json",
+            )
         releases = search_res.get("releases", [])
 
         if not releases:
@@ -236,10 +430,23 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
                 mimetype="application/json",
             )
 
-        full_release = _musicbrainz_get(
-            f"release/{best_match_id}",
-            {"inc": "artists+labels+recordings+release-groups"},
-        )
+        try:
+            full_release = _musicbrainz_get(
+                f"release/{best_match_id}",
+                {"inc": "artists+labels+recordings+release-groups"},
+            )
+        except Exception as detail_err:
+            logging.warning("Dettaglio MusicBrainz fallito per %s, uso fallback: %s", best_match_id, detail_err)
+            fb = _itunes_fallback_lookup(title or releases[0].get("title", ""), artist)
+            if fb:
+                payload = {"found": True, "match_mode": "fallback_itunes", "release": fb, "versions": [], "candidates": []}
+                _cache_set(cache_key, payload)
+                return func.HttpResponse(json.dumps(payload, ensure_ascii=False), status_code=200, mimetype="application/json")
+            return func.HttpResponse(
+                json.dumps({"found": False, "error": "Dettaglio disco non disponibile al momento."}, ensure_ascii=False),
+                status_code=503,
+                mimetype="application/json",
+            )
 
         cover_blob = _fetch_and_store_cover(best_match_id)
         normalized = _parse_release_details(full_release, cover_blob)
@@ -563,31 +770,226 @@ def _extract_and_translate_with_openai(raw_text: str, artist_hint: str = "", tit
     resp.raise_for_status()
     return json.loads(resp.json()["choices"][0]["message"]["content"])
 
+
+def _parse_album_fields_from_text(raw_text: str, artist_hint: str = "", title_hint: str = ""):
+    artist = artist_hint.strip()
+    title = title_hint.strip()
+    tracks = []
+
+    tracks_match = re.search(r"Brani:\s*(.+)$", raw_text, flags=re.IGNORECASE)
+    prefix = raw_text
+    if tracks_match:
+        prefix = raw_text[:tracks_match.start()].strip(" -–—")
+        raw_tracks = [t.strip() for t in tracks_match.group(1).split(",") if t.strip()]
+        tracks = raw_tracks
+
+    prefix_clean = re.sub(r"\(\d{4}\)", "", prefix).strip(" -–—")
+    if (not artist or not title) and " - " in prefix_clean:
+        left, right = prefix_clean.split(" - ", 1)
+        if not artist:
+            artist = left.strip()
+        if not title:
+            title = right.strip()
+
+    return artist or prefix_clean, title or prefix_clean, tracks
+
+
+def _translator_translate_batch(texts):
+    if not texts:
+        return []
+    key = (os.environ.get("AZURE_TRANSLATOR_KEY") or "").strip()
+    region = (os.environ.get("AZURE_TRANSLATOR_REGION") or "").strip()
+    endpoint = (os.environ.get("AZURE_TRANSLATOR_ENDPOINT") or "https://api.cognitive.microsofttranslator.com").strip().rstrip("/")
+    if not key:
+        raise RuntimeError("AZURE_TRANSLATOR_KEY non configurato.")
+
+    url = f"{endpoint}/translate?api-version=3.0&to=it"
+    headers = {
+        "Ocp-Apim-Subscription-Key": key,
+        "Content-Type": "application/json",
+    }
+    if region:
+        headers["Ocp-Apim-Subscription-Region"] = region
+
+    body = [{"text": t} for t in texts]
+    resp = requests.post(url, headers=headers, json=body, timeout=20)
+    resp.raise_for_status()
+    data = resp.json()
+
+    results = []
+    for item in data:
+        detected = ((item.get("detectedLanguage") or {}).get("language") or "").lower()
+        tr = ((item.get("translations") or [{}])[0])
+        translated = (tr.get("text") or "").strip()
+        results.append({
+            "lang": detected,
+            "translated": translated,
+        })
+    return results
+
+
+def _build_album_summary_fallback(artist: str, title: str, raw_text: str, tracks):
+    artist_clean = (artist or "").strip()
+    title_clean = (title or "").strip()
+    raw_clean = (raw_text or "").strip()
+    tracks_clean = [t.strip() for t in (tracks or []) if str(t).strip()]
+
+    artist_it = artist_clean
+    title_it = title_clean
+    raw_it = raw_clean
+    tracks_it = tracks_clean
+
+    try:
+        to_tr = []
+        idx_map = {}
+        if artist_clean:
+            idx_map["artist"] = len(to_tr)
+            to_tr.append(artist_clean)
+        if title_clean:
+            idx_map["title"] = len(to_tr)
+            to_tr.append(title_clean)
+        if raw_clean and not tracks_clean:
+            idx_map["raw"] = len(to_tr)
+            to_tr.append(raw_clean[:600])
+        track_start = len(to_tr)
+        if tracks_clean:
+            to_tr.extend(tracks_clean[:8])
+
+        if to_tr:
+            tr_res = _translator_translate_batch(to_tr)
+            if "artist" in idx_map and tr_res[idx_map["artist"]].get("translated"):
+                artist_it = tr_res[idx_map["artist"]]["translated"]
+            if "title" in idx_map and tr_res[idx_map["title"]].get("translated"):
+                title_it = tr_res[idx_map["title"]]["translated"]
+            if "raw" in idx_map and tr_res[idx_map["raw"]].get("translated"):
+                raw_it = tr_res[idx_map["raw"]]["translated"]
+            if tracks_clean:
+                translated_slice = tr_res[track_start:]
+                tracks_it = [
+                    (translated_slice[i].get("translated") or tracks_clean[i])
+                    for i in range(min(len(tracks_clean), 8))
+                ]
+    except Exception:
+        logging.warning("Fallback summary: traduzione Translator non disponibile, uso testo originale.")
+
+    parts = []
+    if title_it and artist_it and title_it.lower() != artist_it.lower():
+        orig_note = f" (originale: {title_clean} — {artist_clean})" if (title_clean != title_it or artist_clean != artist_it) else ""
+        parts.append(f"Scheda sintetica: «{title_it}» di {artist_it}{orig_note}.")
+    elif title_it or artist_it:
+        main = title_it or artist_it
+        orig_main = title_clean or artist_clean
+        orig_note = f" (originale: {orig_main})" if orig_main and orig_main != main else ""
+        parts.append(f"Scheda sintetica: {main}{orig_note}.")
+
+    if tracks_it:
+        preview = ", ".join(tracks_it[:6])
+        parts.append(f"Tracklist in sintesi: {preview}.")
+    elif raw_it:
+        snippet = raw_it[:320].rstrip()
+        if len(raw_it) > 320:
+            snippet += "…"
+        parts.append(f"Contenuto tradotto/estratto: {snippet}")
+
+    return " ".join(parts).strip()
+
 @app.route(route="env-b/extract-translate", methods=["POST"])
 def env_b_extract_translate(req: func.HttpRequest) -> func.HttpResponse:
     try:
         body = req.get_json()
+        mode = (body.get("mode") or "translate").strip().lower()
         raw_text = (body.get("rawText") or body.get("ocrText") or "").strip()
-        if not raw_text:
-            return _json_resp({"error": "rawText o ocrText obbligatorio."}, status_code=400)
-        extracted = _extract_and_translate_with_openai(
-            raw_text,
-            artist_hint=(body.get("artist") or "").strip(),
-            title_hint=(body.get("title") or "").strip(),
+        artist_hint = (body.get("artist") or "").strip()
+        title_hint = (body.get("title") or "").strip()
+
+        if not raw_text and not title_hint and not artist_hint:
+            return _json_resp({"error": "rawText, ocrText, title o artist obbligatorio."}, status_code=400)
+
+        artist_orig, title_orig, tracks_orig = _parse_album_fields_from_text(
+            raw_text or f"{artist_hint} - {title_hint}".strip(" -"),
+            artist_hint=artist_hint,
+            title_hint=title_hint,
         )
-        return _json_resp({"extraction": extracted}, status_code=200)
+
+        if mode == "summary":
+            endpoint = (os.environ.get("AZURE_OPENAI_ENDPOINT") or "").strip().rstrip("/")
+            if endpoint:
+                extracted = _extract_and_translate_with_openai(
+                    raw_text or f"{artist_orig} - {title_orig}",
+                    artist_hint=artist_orig,
+                    title_hint=title_orig,
+                )
+                return _json_resp({
+                    "mode": "summary",
+                    "summary_it": extracted.get("summary_it") or "",
+                    "extraction": extracted,
+                }, status_code=200)
+
+            summary_it = _build_album_summary_fallback(artist_orig, title_orig, raw_text, tracks_orig)
+            return _json_resp({
+                "mode": "summary",
+                "already_italian": False,
+                "summary_it": summary_it,
+                "extraction": {
+                    "artist": artist_orig,
+                    "title": title_orig,
+                    "tracklist": tracks_orig,
+                    "summary_it": summary_it,
+                },
+            }, status_code=200)
+
+        # Modalità translate (default)
+        items_to_translate = [artist_orig, title_orig, *tracks_orig]
+        tr_results = _translator_translate_batch(items_to_translate)
+
+        artist_tr = tr_results[0] if len(tr_results) > 0 else {"lang": "", "translated": artist_orig}
+        title_tr = tr_results[1] if len(tr_results) > 1 else {"lang": "", "translated": title_orig}
+        tracks_tr = tr_results[2:] if len(tr_results) > 2 else []
+
+        langs = {r["lang"] for r in tr_results if r.get("lang")}
+        already_italian = (
+            len(langs) > 0
+            and langs.issubset({"it"})
+            and artist_tr["translated"].strip().lower() == artist_orig.lower()
+            and title_tr["translated"].strip().lower() == title_orig.lower()
+        )
+
+        mapped_tracks = []
+        for idx, orig_track in enumerate(tracks_orig):
+            t_item = tracks_tr[idx] if idx < len(tracks_tr) else {"lang": "", "translated": orig_track}
+            mapped_tracks.append({
+                "original": orig_track,
+                "translated": t_item["translated"],
+                "already_italian": t_item["lang"] == "it" and t_item["translated"].strip().lower() == orig_track.lower(),
+            })
+
+        return _json_resp({
+            "mode": "translate",
+            "already_italian": already_italian,
+            "message": "È già in italiano." if already_italian else "Traduzione in italiano completata.",
+            "original": {
+                "artist": artist_orig,
+                "title": title_orig,
+                "tracks": tracks_orig,
+            },
+            "translated": {
+                "artist": artist_tr["translated"],
+                "title": title_tr["translated"],
+                "tracks": [x["translated"] for x in mapped_tracks],
+            },
+            "tracks_detail": mapped_tracks,
+        }, status_code=200)
+
     except ValueError as exc:
         return _json_resp({"error": f"JSON non valido: {exc}"}, status_code=400)
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else 502
         detail = exc.response.text[:400] if exc.response is not None else str(exc)
-        logging.exception("Errore HTTP Azure OpenAI in env_b_extract_translate")
-        return _json_resp({"error": f"OpenAI HTTP {status}: {detail}"}, status_code=502)
+        logging.exception("Errore HTTP in env_b_extract_translate")
+        return _json_resp({"error": f"Translator/OpenAI HTTP {status}: {detail}"}, status_code=502)
     except Exception as exc:
         logging.exception("Errore in env_b_extract_translate")
         return _json_resp({"error": str(exc)}, status_code=500)
-
-
 @app.route(route="covers/{*path}", methods=["GET"])
 def get_cover_blob(req: func.HttpRequest) -> func.HttpResponse:
     raw_path = (req.route_params.get("path") or "").strip().lstrip("/")

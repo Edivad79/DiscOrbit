@@ -13,7 +13,9 @@ export interface TrackItem {
 }
 
 export interface ReleaseData {
+  id?: string;
   mbid?: string;
+  release_group_id?: string;
   title?: string;
   artist?: string;
   date?: string;
@@ -24,12 +26,23 @@ export interface ReleaseData {
   catalog_numbers?: string[];
   formats?: string[];
   tracklist?: TrackItem[];
+  tracks?: Array<TrackItem | string>;
+  coverUrl?: string | null;
+  cover_url?: string | null;
   cover_blob?: string | null;
 }
 
 export interface LookupResponse {
   found?: boolean;
+  match_mode?: string;
+  message?: string | null;
+  error?: string | null;
+  suggestion_message?: string | null;
+  suggested_artist?: string | null;
   release?: ReleaseData | null;
+  versions?: ReleaseData[];
+  candidates?: ReleaseData[];
+  releases?: ReleaseData[];
 }
 
 export type LookupErrorKind = "not_found" | "rate_limit" | "server" | "timeout" | "network" | "http";
@@ -37,12 +50,14 @@ export type LookupErrorKind = "not_found" | "rate_limit" | "server" | "timeout" 
 export class LookupError extends Error {
   readonly kind: LookupErrorKind;
   readonly status?: number;
+  readonly payload?: LookupResponse;
 
-  constructor(kind: LookupErrorKind, message: string, status?: number) {
+  constructor(kind: LookupErrorKind, message: string, status?: number, payload?: LookupResponse) {
     super(message);
     this.name = "LookupError";
     this.kind = kind;
     this.status = status;
+    this.payload = payload;
   }
 }
 
@@ -88,24 +103,56 @@ export async function lookupRelease(
       signal: controller.signal,
     });
 
+    let parsedBody: LookupResponse | undefined;
+    try {
+      parsedBody = (await response.json()) as LookupResponse;
+    } catch {
+      parsedBody = undefined;
+    }
+
     if (!response.ok) {
+      const serverMsg = parsedBody?.error || parsedBody?.message;
       if (response.status === 404) {
-        throw new LookupError("not_found", "Nessuna release trovata per i criteri inseriti.", 404);
+        throw new LookupError(
+          "not_found",
+          serverMsg || "Nessuna release trovata per i criteri inseriti.",
+          404,
+          parsedBody
+        );
       }
       if (response.status === 429) {
-        throw new LookupError("rate_limit", "Troppe richieste in questo momento. Riprova tra qualche secondo.", 429);
+        throw new LookupError(
+          "rate_limit",
+          serverMsg || "Troppe richieste in questo momento. Riprova tra qualche secondo.",
+          429,
+          parsedBody
+        );
+      }
+      if (response.status === 503) {
+        throw new LookupError(
+          "server",
+          serverMsg || "Ricerca temporaneamente lenta o non disponibile. Riprova tra poco.",
+          503,
+          parsedBody
+        );
       }
       if (response.status >= 500) {
         throw new LookupError(
           "server",
-          `Il servizio di ricerca ha risposto con errore (${response.status}). Riprova tra poco.`,
-          response.status
+          serverMsg || `Il servizio di ricerca ha risposto con errore (${response.status}). Riprova tra poco.`,
+          response.status,
+          parsedBody
         );
       }
-      throw new LookupError("http", `Richiesta non riuscita (HTTP ${response.status}).`, response.status);
+      throw new LookupError(
+        "http",
+        serverMsg || `Richiesta non riuscita (HTTP ${response.status}).`,
+        response.status,
+        parsedBody
+      );
     }
 
-    return (await response.json()) as LookupResponse;
+    return parsedBody ?? {};
   } catch (err) {
     if (err instanceof LookupError) {
       throw err;

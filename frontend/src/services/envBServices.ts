@@ -251,24 +251,51 @@ export interface EnvBExtractionResult {
   summary_it?: string;
 }
 
+export interface EnvBAlbumTranslationFields {
+  artist?: string;
+  title?: string;
+  tracks?: string[];
+}
+
+export interface EnvBTrackTranslationDetail {
+  original: string;
+  translated: string;
+  already_italian?: boolean;
+}
+
 export interface EnvBExtractTranslateResponse {
+  mode?: "translate" | "summary";
+  already_italian?: boolean;
+  message?: string;
+  original?: EnvBAlbumTranslationFields;
+  translated?: EnvBAlbumTranslationFields;
+  tracks_detail?: EnvBTrackTranslationDetail[];
+  summary_it?: string;
   extraction?: EnvBExtractionResult;
 }
 
 export function extractTranslateEnvB(input: {
+  mode?: "translate" | "summary";
   rawText?: string;
   ocrText?: string;
+  artist?: string;
+  title?: string;
 }) {
   const rawText = input.rawText?.trim();
   const ocrText = input.ocrText?.trim();
-  if (!rawText && !ocrText) {
+  const artist = input.artist?.trim();
+  const title = input.title?.trim();
+  if (!rawText && !ocrText && !artist && !title) {
     throw new Error("rawText o ocrText obbligatorio.");
   }
   return envBRequest<EnvBExtractTranslateResponse>(`/extract-translate`, {
     method: "POST",
     body: JSON.stringify({
+      mode: input.mode ?? "translate",
       ...(rawText ? { rawText } : {}),
       ...(ocrText ? { ocrText } : {}),
+      ...(artist ? { artist } : {}),
+      ...(title ? { title } : {}),
     }),
   });
 }
