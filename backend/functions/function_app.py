@@ -340,6 +340,13 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
             cands = _dedupe_candidates(cands)[:8]
         except Exception:
             cands = []
+        if not cands:
+            try:
+                fb = _itunes_fallback_lookup("", artist)
+                if fb:
+                    cands = [fb]
+            except Exception:
+                pass
         return func.HttpResponse(
             json.dumps(
                 {
@@ -350,6 +357,7 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
                     "release": None,
                     "versions": [],
                     "candidates": cands,
+                    "suggestions": cands,
                 },
                 ensure_ascii=False,
             ),
