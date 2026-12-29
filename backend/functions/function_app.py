@@ -418,18 +418,21 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
             fallback = _itunes_fallback_lookup(title, artist)
             if fallback:
                 cands_q = _itunes_search_candidates(q or title, artist, limit=6) if (q and not artist and not title) else []
+                extra_title_cands = _itunes_search_candidates(title, "", limit=6) if (title and not artist and not barcode) else []
+                merged_cands = _dedupe_candidates((cands_q or []) + extra_title_cands)[:6]
+                is_dym = bool(cands_q)
                 payload = {
-                    "found": True if not cands_q else False,
-                    "match_mode": "did_you_mean" if cands_q else "fallback_itunes",
-                    "message": "Forse cercavi uno di questi titoli?" if cands_q else None,
-                    "release": None if cands_q else fallback,
+                    "found": True if not is_dym else False,
+                    "match_mode": "did_you_mean" if is_dym else "fallback_itunes",
+                    "message": "Forse cercavi uno di questi titoli?" if is_dym else None,
+                    "release": None if is_dym else fallback,
                     "versions": [],
-                    "candidates": cands_q,
-                    "suggestions": cands_q,
+                    "candidates": merged_cands,
+                    "suggestions": merged_cands,
                 }
                 _cache_set(cache_key, payload)
                 return func.HttpResponse(json.dumps(payload, ensure_ascii=False), status_code=200, mimetype="application/json")
-            if barcode and barcode.isdigit() and len(barcode) >= 8:
+            if barcode and barcode.isdigit() and len(barcode) in (8, 12, 13, 14) and len(set(barcode)) > 1:
                 fb_upc = _itunes_barcode_lookup(barcode)
                 if fb_upc:
                     payload = {
@@ -502,7 +505,13 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
         cached_release = _read_release_from_cosmos(best_match_id)
         if cached_release is not None:
             extra_cands = _itunes_search_candidates(title, artist, limit=6) if (title and not artist and not barcode) else []
-            versions = cached_release.get("versions") if isinstance(cached_release, dict) and isinstance(cached_release.get("versions"), list) else []
+            versions = []
+            if isinstance(cached_release, dict):
+                for k in ("versions", "editions", "releases"):
+                    val = cached_release.get(k)
+                    if isinstance(val, list) and val:
+                        versions = val
+                        break
             return func.HttpResponse(
                 json.dumps(
                     {
@@ -532,8 +541,8 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
                 _cache_set(cache_key, payload)
                 return func.HttpResponse(json.dumps(payload, ensure_ascii=False), status_code=200, mimetype="application/json")
             return func.HttpResponse(
-                json.dumps({"found": False, "error": "Nessun disco trovato."}, ensure_ascii=False),
-                status_code=503,
+                json.dumps({"found": False, "match_mode": "not_found", "message": "Nessun disco trovato."}, ensure_ascii=False),
+                status_code=404,
                 mimetype="application/json",
             )
 
