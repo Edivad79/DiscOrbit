@@ -89,6 +89,44 @@ def _cache_set(key: str, payload: Dict[str, Any]) -> None:
         _LOOKUP_CACHE.pop(oldest_key, None)
     _LOOKUP_CACHE[key] = (time.monotonic(), payload)
 
+
+def _itunes_album_tracks(collection_id: Any) -> List[Dict[str, Any]]:
+    cid = str(collection_id or "").strip()
+    if not cid.isdigit():
+        return []
+    cache_key = f"itunes_tracks:{cid}"
+    cached = _cache_get(cache_key)
+    if isinstance(cached, list):
+        return cached
+    try:
+        resp = requests.get(
+            "https://itunes.apple.com/lookup",
+            params={"id": cid, "entity": "song", "limit": 200},
+            headers={"User-Agent": "DiscOrbit/1.0"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        data = resp.json() if resp.content else {}
+        results = data.get("results") if isinstance(data, dict) else []
+        tracks: List[Dict[str, Any]] = []
+        for idx, item in enumerate(results or []):
+            if not isinstance(item, dict) or item.get("wrapperType") != "track":
+                continue
+            title = str(item.get("trackName") or "").strip()
+            if not title:
+                continue
+            pos = item.get("trackNumber") or (idx + 1)
+            tracks.append({
+                "position": str(pos),
+                "title": title,
+                "duration_ms": item.get("trackTimeMillis"),
+            })
+        _cache_set(cache_key, tracks)
+        return tracks
+    except Exception as exc:
+        logging.warning("Recupero tracce iTunes fallito per %s: %s", cid, exc)
+        return []
+
 def _itunes_fallback_lookup(title: str, artist: str) -> Optional[Dict[str, Any]]:
     term = " ".join(p for p in (artist, title) if p).strip()
     if not term:
@@ -112,7 +150,7 @@ def _itunes_fallback_lookup(title: str, artist: str) -> Optional[Dict[str, Any]]
             "year": (top.get("releaseDate") or "")[:4] or None,
             "coverUrl": cover,
             "source": "itunes",
-            "tracks": [],
+            "tracks": _itunes_album_tracks(top.get("collectionId") or top.get("id")),
         }
     except Exception as exc:
         logging.warning("Fallback iTunes fallito: %s", exc)
@@ -140,7 +178,7 @@ def _itunes_search_candidates(title: str, artist: str, limit: int = 6):
                 "year": (item.get("releaseDate") or "")[:4] or None,
                 "coverUrl": cover,
                 "source": "itunes",
-                "tracks": [],
+                "tracks": _itunes_album_tracks(item.get("collectionId") or item.get("id")),
             })
         return _dedupe_candidates(out)[:limit]
     except Exception as exc:
@@ -173,7 +211,7 @@ def _itunes_barcode_lookup(barcode: str) -> Optional[Dict[str, Any]]:
             "barcode": clean,
             "coverUrl": cover,
             "source": "itunes_upc",
-            "tracks": [],
+            "tracks": _itunes_album_tracks(best.get("collectionId") or best.get("trackId")),
         }
     except Exception as exc:
         logging.warning("Fallback iTunes barcode fallito per %s: %s", clean, exc)

@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from "react";
+import { appConfig } from "./config/env";
 import { extractTranslateEnvB, type EnvBExtractionResult } from "./services/envBServices";
+import { lookupRelease, LookupError, type LookupResponse } from "./services/lookupService";
 import "./App.css";
 
 type TabKey = "search" | "translate" | "collection" | "tips";
@@ -49,7 +51,7 @@ function buildFallbackSuggestions(title: string, artist: string): AlbumItem[] {
   });
 }
 
-const API_BASE = "https://apim-discorbit-a.azure-api.net/api/lookup";
+const API_ORIGIN = appConfig.apiBaseUrl.replace(/\/api\/?$/, "");
 function normalizeReleases(raw: unknown): AlbumItem[] {
   const obj = (raw ?? {}) as Record<string, unknown>;
   const list: Array<Record<string, unknown>> = [];
@@ -76,9 +78,9 @@ function normalizeReleases(raw: unknown): AlbumItem[] {
       coverUrl: (() => {
         const raw = typeof r.coverUrl === "string" ? r.coverUrl : typeof r.cover_url === "string" ? r.cover_url : "";
         if (raw.startsWith("http")) return raw;
-        if (raw.startsWith("/api/covers/")) return `https://apim-discorbit-a.azure-api.net${raw}`;
+        if (raw.startsWith("/api/covers/")) return `${API_ORIGIN}${raw}`;
         const mbid = r.release_mbid || r.releaseMbid || r.mbid;
-        return typeof mbid === "string" && mbid ? `https://apim-discorbit-a.azure-api.net/api/covers/${mbid}/front.jpg` : undefined;
+        return typeof mbid === "string" && mbid ? `${API_ORIGIN}/api/covers/${mbid}/front.jpg` : undefined;
       })(),
       tracks,
     };
@@ -101,7 +103,12 @@ export default function App() {
   const [titleQuery, setTitleQuery] = useState(""); const [artistQuery, setArtistQuery] = useState(""); const [barcodeQuery, setBarcodeQuery] = useState("");
   const [results, setResults] = useState<AlbumItem[]>([]);
   const [suggestions, setSuggestions] = useState<AlbumItem[]>([]);
+  const [candidateCards, setCandidateCards] = useState<AlbumItem[]>([]);
+  const [editions, setEditions] = useState<AlbumItem[]>([]);
+  const [selectedEditionId, setSelectedEditionId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string>("");
+  const [detailAlbum, setDetailAlbum] = useState<AlbumItem | null>(null);
+  const [loadingTracks, setLoadingTracks] = useState(false);
   const [expandedTracksId, setExpandedTracksId] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [selected, setSelected] = useState<AlbumItem | null>(null);
@@ -134,66 +141,79 @@ export default function App() {
     const t = rawTitle.trim();
     const a = rawArtist.trim();
     const b = rawBarcode.trim();
+    if (!t && !a && !b) {
+      setResults([]);
+      setSuggestions([]);
+      setNotice(null);
+      setWarning("Inserisci almeno un campo: Titolo, Autore o Barcode.");
+      return;
+    }
+
     setSearching(true);
     setNotice(null);
     setWarning(null);
     setSuggestions([]);
 
-    const params = new URLSearchParams();
-    if (t) params.set("title", t);
-    if (a) params.set("artist", a);
-    if (b) params.set("barcode", b);
-
-    const fetchLookup = async (qs: URLSearchParams) => {
-      const res = await fetch(`${API_BASE}?${qs.toString()}`);
-      if (res.status === 404 && (t || a)) {
-        await new Promise((r) => setTimeout(r, 350));
-        return fetch(`${API_BASE}?${qs.toString()}`);
-      }
-      return res;
-    };
-
     try {
-      let res = await fetchLookup(params);
-
-      // Se con autore non trova nulla, prova solo con titolo
-      if (!res.ok && t && a) {
-        const titleOnly = new URLSearchParams({ title: t });
-        const retryTitle = await fetchLookup(titleOnly);
-        if (retryTitle.ok) res = retryTitle;
+      let res: LookupResponse;
+      try {
+        res = await lookupRelease({
+          title: t || undefined,
+          artist: a || undefined,
+          barcode: b || undefined,
+        });
+      } catch (err) {
+        if (err instanceof LookupError && err.status === 404 && t && a) {
+          res = await lookupRelease({ title: t });
+        } else {
+          throw err;
+        }
       }
 
-      if (!res.ok) {
-        setResults([]);
-        const sug = buildFallbackSuggestions(t, a);
-        setSuggestions(sug);
-        setNotice(sug.length > 0 ? "Forse cercavi uno di questi dischi:" : null);
-        setWarning(sug.length > 0 ? null : fallbackMessage(res.status));
-        return;
-      }
+      const rawJson = res as unknown as Record<string, unknown>;
+      const rawCandidates = [
+        ...(Array.isArray(rawJson.candidates) ? rawJson.candidates : []),
+        ...(Array.isArray(rawJson.suggestions) ? rawJson.suggestions : []),
+      ];
 
-      const rawJson = (await res.json()) as Record<string, unknown>;
-      const parsed = normalizeReleases(rawJson);
-      const rawCandidates = normalizeReleases({
-        candidates: [
-          ...(Array.isArray(rawJson.candidates) ? rawJson.candidates : []),
-          ...(Array.isArray(rawJson.suggestions) ? rawJson.suggestions : []),
-        ],
-      });
-
-      // Deduplica finale
+      const mapped = normalizeReleases(res);
       const seen = new Set<string>();
-      const deduped = parsed.filter((item) => {
-        const k = `${item.title.toLowerCase()}|${item.artist.toLowerCase()}|${item.year}`;
-        if (seen.has(k)) return false;
-        seen.add(k);
+      const deduped = mapped.filter((item) => {
+        const key = `${item.title.toLowerCase()}|${item.artist.toLowerCase()}|${item.year}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
         return true;
       });
 
-      if (deduped.length > 0) {
+      const mappedSuggestions = normalizeReleases({
+        candidates: rawCandidates,
+      } as unknown);
+
+      if (deduped.length > 0 && !rawJson.needs_title) {
         setResults(deduped);
+      const normTitle = t.trim().toLowerCase();
+      const normArtist = a.trim().toLowerCase();
+      const exactMatches = normTitle && normArtist
+        ? deduped.filter(
+            (d) =>
+              d.title.trim().toLowerCase() === normTitle &&
+              d.artist.trim().toLowerCase() === normArtist
+          )
+        : [];
+      if (exactMatches.length > 0) {
+        setSuggestions([]);
+        setCandidateCards([]);
+        setEditions(exactMatches);
+        setSelectedEditionId(exactMatches[0].id);
+        setNotice(null);
+      } else {
+        setEditions([]);
+        setSelectedEditionId(null);
+      }
+
         setSelectedId(deduped[0].id);
-        setSuggestions(rawCandidates);
+        setSuggestions(mappedSuggestions);
+        setCandidateCards(mappedSuggestions.length > 0 ? mappedSuggestions : deduped);
         const normQ = t.toLowerCase();
         const isExact = !normQ || deduped.some((d) => d.title.toLowerCase() === normQ);
         if (a) {
@@ -206,10 +226,11 @@ export default function App() {
         return;
       }
 
-      const sug = rawCandidates.length > 0 ? rawCandidates : buildFallbackSuggestions(t, a);
+      const sug = mappedSuggestions.length > 0 ? mappedSuggestions : buildFallbackSuggestions(t, a);
       setResults([]);
       setSuggestions(sug);
-      setNotice(sug.length > 0 ? "Forse cercavi uno di questi dischi:" : null);
+      setCandidateCards(sug);
+      setNotice(null);
       if (rawJson.needs_title) {
         setWarning(
           String(
@@ -222,18 +243,162 @@ export default function App() {
       } else if (rawJson.message && rawJson.match_mode === "did_you_mean") {
         setWarning(String(rawJson.message));
       }
-    } catch {
+    } catch (err) {
       setResults([]);
       const sug = buildFallbackSuggestions(t, a);
       setSuggestions(sug);
-      setNotice(sug.length > 0 ? "Forse cercavi uno di questi dischi:" : null);
-      if (sug.length === 0) setWarning(fallbackMessage());
+      setCandidateCards(sug);
+      setNotice(null);
+      if (err instanceof LookupError) {
+        setWarning(fallbackMessage(err.status ?? 500));
+      } else {
+        setWarning(fallbackMessage(500));
+      }
     } finally {
       setSearching(false);
     }
   };
+
+  const extractTracksDeep = (payload: unknown): TrackInfo[] => {
+    const queue: unknown[] = [payload];
+    const visited = new Set<unknown>();
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (!cur || typeof cur !== "object" || visited.has(cur)) continue;
+      visited.add(cur);
+      const obj = cur as Record<string, unknown>;
+      for (const key of ["tracklist", "tracks", "track_list"]) {
+        const arr = obj[key];
+        if (Array.isArray(arr) && arr.length > 0) {
+          return arr.map((tr, i) => {
+            if (typeof tr === "string") return { position: String(i + 1), title: tr };
+            const tObj = (tr && typeof tr === "object") ? (tr as Record<string, unknown>) : {};
+            return {
+              position: String(tObj.position ?? tObj.track_number ?? tObj.number ?? i + 1),
+              title: String(tObj.title ?? tObj.name ?? tObj.track ?? "Brano"),
+            };
+          });
+        }
+      }
+      for (const val of Object.values(obj)) {
+        if (val && typeof val === "object") queue.push(val);
+      }
+    }
+    return [];
+  };
+  const formatEditionLabel = (item: AlbumItem, idx: number) => {
+    const raw = `${item.title} ${item.barcode}`.toLowerCase();
+    const tags: string[] = [];
+    if (raw.includes("vinyl") || raw.includes("vinile") || raw.includes("lp")) tags.push("Vinile");
+    else if (raw.includes("cd")) tags.push("CD");
+    if (raw.includes("remaster") || raw.includes("deluxe")) tags.push("Remaster/Deluxe");
+    if (item.year) tags.push(item.year);
+    if (item.barcode) tags.push(`Barcode ${item.barcode}`);
+    if (tags.length === 0) tags.push(`Edizione ${idx + 1}`);
+    return `${tags.join(" · ")} — ${item.title}`;
+  };
+  const selectCandidateAndSearch = async (album: AlbumItem) => {
+    const t = album.title.trim();
+    const a = album.artist && album.artist !== "Cerca solo per titolo" ? album.artist.trim() : "";
+    const b = album.barcode.trim();
+
+    setTitleQuery(t);
+    setArtistQuery(a);
+    setBarcodeQuery(b);
+
+    setSuggestions([]);
+    setCandidateCards([]);
+    setResults([]);
+    setNotice(null);
+    setWarning(null);
+
+    setSelectedId(album.id);
+    setDetailAlbum(album);
+    setLoadingTracks(true);
+
+    try {
+      const base = appConfig.apiBaseUrl.replace(/\/+$/, "");
+      const headers: Record<string, string> = appConfig.functionsKey
+        ? { "x-functions-key": appConfig.functionsKey }
+        : {};
+
+      const attempts: URLSearchParams[] = [];
+      if (album.id) attempts.push(new URLSearchParams({ mbid: album.id }));
+      if (t && a) {
+        const pTitleArtist = new URLSearchParams({ title: t, artist: a });
+        if (b) pTitleArtist.set("barcode", b);
+        attempts.push(pTitleArtist);
+      } else if (t) {
+        attempts.push(new URLSearchParams({ title: t }));
+      }
+
+      for (const qs of attempts) {
+        const res = await fetch(`${base}/lookup?${qs.toString()}`, { headers });
+        if (!res.ok) continue;
+        const data = await res.json();
+        const normalized = normalizeReleases(data);
+        const deepTracks = extractTracksDeep(data);
+        const match =
+          normalized.find((x) => x.id === album.id && x.tracks.length > 0) ||
+          normalized.find((x) => x.tracks.length > 0);
+        const tracks = match?.tracks?.length ? match.tracks : deepTracks;
+        if (tracks.length > 0) {
+          const updated: AlbumItem = {
+            ...(match ?? album),
+            title: t || (match?.title ?? album.title),
+            artist: a || (match?.artist ?? album.artist),
+            barcode: b || (match?.barcode ?? album.barcode),
+            tracks,
+            coverUrl: match?.coverUrl || album.coverUrl,
+          };
+          setDetailAlbum(updated);
+          setSelectedId(updated.id);
+          break;
+        }
+      }
+    } catch {
+      // Mantiene la scheda singola aperta con il messaggio di tracklist
+    } finally {
+      setLoadingTracks(false);
+    }
+  };
+  const openAlbumDetail = async (album: AlbumItem) => {
+    setSelectedId(album.id);
+    setDetailAlbum(album);
+    if (album.tracks.length > 0) return;
+    setLoadingTracks(true);
+    try {
+      const base = appConfig.apiBaseUrl.replace(/\/+$/, "");
+      const headers: Record<string, string> = appConfig.functionsKey ? { "x-functions-key": appConfig.functionsKey } : {};
+      const params = new URLSearchParams();
+      if (album.id) params.set("mbid", album.id);
+      if (album.barcode) params.set("barcode", album.barcode);
+      if (album.title) params.set("title", album.title);
+      if (album.artist) params.set("artist", album.artist);
+      const res = await fetch(`${base}/lookup?${params.toString()}`, { headers });
+      if (res.ok) {
+        const data = await res.json();
+        const normalized = normalizeReleases(data);
+        const deepTracks = extractTracksDeep(data);
+        const match =
+          normalized.find((x) => x.id === album.id && x.tracks.length > 0) ||
+          normalized.find((x) => x.tracks.length > 0);
+        if (match && match.tracks.length > 0) {
+          const resolvedTracks = match?.tracks?.length ? match.tracks : deepTracks;
+          const updated: AlbumItem = { ...album, tracks: resolvedTracks.length > 0 ? resolvedTracks : album.tracks, coverUrl: match?.coverUrl || album.coverUrl };
+          setDetailAlbum(updated);
+          setResults((prev) => prev.map((r) => (r.id === album.id ? updated : r)));
+        }
+      }
+    } catch {
+      // Mantiene la scheda aperta con messaggio esplicito
+    } finally {
+      setLoadingTracks(false);
+    }
+  };
   const onSearchSubmit = (e: FormEvent) => { e.preventDefault(); void runSearch(titleQuery, artistQuery, barcodeQuery); };
   const goToTranslate = (album: AlbumItem) => {
+    try { sessionStorage.setItem("discorbit_selected_album", JSON.stringify(album)); } catch {}
     setSelected(album); setSelectedId(album.id);
     setNotes(`${album.artist} - ${album.title}${album.year ? ` (${album.year})` : ""} - Brani: ${album.tracks.map((tr) => tr.title).join(", ")}`);
     setSummaryText(null); setTranslationView(null); setNotice(null); setWarning(null); setTab("translate");
@@ -246,18 +411,26 @@ export default function App() {
 }
 
 const handleExtract = async (mode: "translate" | "summary") => {
-      if (!selected) {
+      let targetAlbum = selected ?? detailAlbum;
+      if (!targetAlbum) {
+        try {
+          const raw = sessionStorage.getItem("discorbit_selected_album");
+          if (raw) targetAlbum = JSON.parse(raw) as AlbumItem;
+        } catch {}
+      }
+      if (!targetAlbum) {
         setWarning("Seleziona prima un album dalla Ricerca per tradurre o riassumere.");
         return;
       }
+      if (!selected) setSelected(targetAlbum);
       setBusy(mode); setNotice(null); setWarning(null);
       try {
         const res = await extractTranslateEnvB({
           mode,
           rawText: notes,
-          ocrText: selected ? `${selected.artist} - ${selected.title}` : "",
-          artist: selected?.artist ?? "",
-          title: selected?.title ?? "",
+          ocrText: `${targetAlbum.artist} - ${targetAlbum.title}`,
+          artist: targetAlbum.artist ?? "",
+          title: targetAlbum.title ?? "",
         });
         const rawObj = (res ?? {}) as unknown as Record<string, unknown>;
         const data = (rawObj.extraction ?? rawObj.data ?? rawObj) as ExtraExtraction;
@@ -310,6 +483,18 @@ const handleExtract = async (mode: "translate" | "summary") => {
         setBusy(null);
       }
     };
+  const handleSelectForTranslate = (album: AlbumItem) => {
+    setSelected(album);
+    setSelectedId(album.id);
+    setNotes(`${album.artist} - ${album.title}${album.year ? ` (${album.year})` : ""} - Brani: ${album.tracks.map((tr) => tr.title).join(", ")}`);
+    setSummaryText(null);
+    setTranslationView(null);
+    setNotice(null);
+    setWarning(null);
+    try { sessionStorage.setItem("discorbit_selected_album", JSON.stringify(album)); } catch {}
+    void openAlbumDetail(album);
+    setTab("translate");
+  };
   return (
     <div>
       <header className="topbar">
@@ -353,38 +538,143 @@ const handleExtract = async (mode: "translate" | "summary") => {
             )}
             {warning && <p className="warn" role="alert">{warning}</p>}
             {notice && <p className="notice">{notice}</p>}
-            <ul className="album-list">
+
+                        {editions.length > 0 && (
+          <section aria-label="Versioni disponibili" className="suggestions-box" style={{ marginBottom: "1rem" }}>
+            <h2>Versioni disponibili per {editions[0].title} — {editions[0].artist}</h2>
+            <div className="suggestions-list">
+              {editions.map((ed, idx) => (
+                <button
+                  key={`ed-${ed.id}-${idx}`}
+                  type="button"
+                  className={selectedEditionId === ed.id ? "chip active" : "chip"}
+                  onClick={() => {
+                    setSelectedEditionId(ed.id);
+                    void selectCandidateAndSearch(ed);
+                  }}
+                >
+                  {formatEditionLabel(ed, idx)}
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {!detailAlbum && editions.length === 0 && suggestions.length > 0 && (
+          <section aria-label="Forse cercavi" className="suggestions-box" style={{ marginBottom: "1rem" }}>
+            <h2>Forse cercavi</h2>
+            <div className="suggestions-list">
+              {suggestions.map((sug) => (
+                <button
+                  key={`top-${sug.id}`}
+                  type="button"
+                  className={selectedId === sug.id ? "chip active" : "chip"}
+                  onClick={() => {
+                    setSelectedId(sug.id);
+                    document.getElementById(`cand-${sug.id}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                  }}
+                >
+                  {sug.title}{sug.artist ? ` — ${sug.artist}` : ""}{sug.year ? ` (${sug.year})` : ""}
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+        {!detailAlbum && candidateCards.length > 0 && (
+          <section aria-label="Schede candidati" style={{ marginBottom: "1.25rem" }}>
+            <h2 style={{ fontSize: "1.05rem", marginBottom: "0.75rem" }}>Schede trovate — seleziona quella giusta</h2>
+            <ul className="album-list" style={{ marginTop: 0 }}>
+              {candidateCards.map((cand) => (
+                <li
+                  id={`cand-${cand.id}`}
+                  key={`card-${cand.id}`}
+                  className={selectedId === cand.id ? "album-card selected" : "album-card"}
+                  onClick={() => setSelectedId(cand.id)}
+                >
+                  <div className="cover-box" aria-hidden="true">
+                    {cand.coverUrl ? <img src={cand.coverUrl} alt={`Copertina di ${cand.title}`} onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = "none"; }} /> : <span>{cand.title}</span>}
+                  </div>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: "1.1rem" }}>{cand.title}</h3>
+                    <div className="album-meta">
+                      {cand.artist}
+                      {cand.year ? ` · ${cand.year}` : ""}
+                      {cand.barcode ? ` · Barcode: ${cand.barcode}` : ""}
+                    </div>
+                    <div className="actions" style={{ marginTop: "0.65rem" }}>
+                      <button
+                        type="button"
+                        className="btn-open-album"
+                        aria-label={`Apri scheda album ${cand.title} di ${cand.artist}`}
+                        onClick={(e) => { e.stopPropagation(); void selectCandidateAndSearch(cand); }}
+                      >
+                        Apri scheda album
+                      </button>
+                    </div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {detailAlbum && (
+          <article className="box-card" style={{ marginBottom: "1rem", borderColor: "#38bdf8" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
+              <div>
+                <h2 style={{ margin: 0 }}>{detailAlbum.title}</h2>
+                <div className="album-meta">
+                  {detailAlbum.artist}
+                  {detailAlbum.year ? ` · ${detailAlbum.year}` : ""}
+                  {detailAlbum.barcode ? ` · Barcode: ${detailAlbum.barcode}` : ""}
+                </div>
+              </div>
+              <div className="actions" style={{ marginTop: 0 }}>
+                <button type="button" className="btn-primary" onClick={() => handleSelectForTranslate(detailAlbum)}>
+                  Vai a traduci e riassumi
+                </button>
+                <button type="button" className="btn-secondary" onClick={() => { setDetailAlbum(null); setEditions([]); if (titleQuery || artistQuery || barcodeQuery) void runSearch(titleQuery, artistQuery, barcodeQuery); }}>
+                  Torna ai risultati
+                </button>
+                <button type="button" className="btn-secondary" onClick={() => setDetailAlbum(null)}>
+                  Chiudi scheda
+                </button>
+              </div>
+            </div>
+            <div style={{ marginTop: "0.85rem" }}>
+              <strong>Brani dell&apos;album ({detailAlbum.tracks.length})</strong>
+              {loadingTracks ? (
+                <p className="album-meta" style={{ marginBottom: 0 }}>Caricamento tracklist...</p>
+              ) : detailAlbum.tracks.length > 0 ? (
+                <ol className="track-list">
+                  {detailAlbum.tracks.map((tr: TrackInfo, i: number) => (
+                    <li key={`${detailAlbum.id}-detail-t-${i}`}>{formatTrackLabel(tr.position, tr.title, i)}</li>
+                  ))}
+                </ol>
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap", marginTop: "6px" }}>
+                  <span className="album-meta" style={{ margin: 0 }}>
+                    La fonte non ha restituito i brani per questa edizione al momento.
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => { void selectCandidateAndSearch(detailAlbum); }}
+                  >
+                    Riprova tracklist
+                  </button>
+                </div>
+              )}
+            </div>
+          </article>
+        )}
+
+        <ul className="album-list">
               {results.map((item) => {
                 const isSelected = selectedId === item.id, isOpen = expandedTracksId === item.id;
                 return (
                   <li key={item.id} className={isSelected ? "album-card selected" : "album-card"} onClick={() => setSelectedId(item.id)}>
                     <div className="cover-box" aria-hidden="true">{item.coverUrl ? <img src={item.coverUrl} alt="" /> : <span>{item.title}</span>}</div>
-      {suggestions.length > 0 && (
-        <section aria-label="Forse cercavi" className="suggestions-box">
-          <h2>Forse cercavi</h2>
-          <div className="suggestions-list">
-            {suggestions.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setTitleQuery(item.title);
-                  if (item.artist && item.artist !== "Cerca solo per titolo") {
-                    setArtistQuery(item.artist);
-                  }
-                  void runSearch(
-                    item.title,
-                    item.artist === "Cerca solo per titolo" ? "" : item.artist,
-                    item.barcode
-                  );
-                }}
-              >
-                {item.title}{item.artist ? ` — ${item.artist}` : ""}{item.year ? ` (${item.year})` : ""}
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
                     <div>
                       <h2 style={{ margin: 0, fontSize: "1.2rem" }}>{item.title}</h2>
                       <div className="album-meta">{item.artist}{item.year ? ` · ${item.year}` : ""}{item.barcode ? ` · Barcode: ${item.barcode}` : ""}</div>
@@ -393,12 +683,13 @@ const handleExtract = async (mode: "translate" | "summary") => {
                         <button type="button" className="btn-primary" onClick={(e) => { e.stopPropagation(); goToTranslate(item); }}>Vai a traduci e riassumi</button>
                         <button type="button" className="btn-locked" aria-disabled="true" onClick={(e) => { e.stopPropagation(); lockMessage(); }}>Salva (bloccato)</button>
                       </div>
-                      {isOpen && <div className="box-card"><strong>Brani dell&apos;album ({item.tracks.length})</strong><ol className="track-list">{item.tracks.map((tr, i) => <li key={`${item.id}-t-${i}`}>{formatTrackLabel(tr.position, tr.title, i)}</li>)}</ol></div>}
+                      {isOpen && <div className="box-card"><strong>Brani dell&apos;album ({item.tracks.length})</strong>{item.tracks.length > 0 ? <ol className="track-list">{item.tracks.map((tr, i) => <li key={`${item.id}-t-${i}`}>{formatTrackLabel(tr.position, tr.title, i)}</li>)}</ol> : <p className="album-meta" style={{ marginBottom: 0 }}>Tracklist non disponibile per questa fonte.</p>}</div>}
                     </div>
                   </li>
                 );
               })}
             </ul>
+
           </section>
         )}
         {tab === "translate" && (
