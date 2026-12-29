@@ -180,6 +180,19 @@ def _itunes_barcode_lookup(barcode: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _extract_release_versions(obj):
+    if not isinstance(obj, dict):
+        return []
+    out = []
+    for k in ("versions", "editions", "releases", "alternate_releases", "other_versions"):
+        val = obj.get(k)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    out.append(item)
+    return _dedupe_candidates(out)[:15]
+
+
 def _dedupe_candidates(items):
     seen = set()
     out = []
@@ -330,6 +343,16 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
     - ?title=The+Dark+Side+of+the+Moon&artist=Pink+Floyd
     """
     barcode = (req.params.get("barcode") or "").strip()
+    _bc_digits = "".join(ch for ch in barcode if ch.isdigit())
+    if barcode and (len(_bc_digits) not in (8, 12, 13, 14) or len(set(_bc_digits)) <= 1):
+        return func.HttpResponse(
+            json.dumps(
+                {"found": False, "match_mode": "not_found", "message": "Barcode non valido o inesistente."},
+                ensure_ascii=False,
+            ),
+            status_code=404,
+            mimetype="application/json",
+        )
     title = (req.params.get("title") or "").strip()
     artist = (req.params.get("artist") or "").strip()
     q = (req.params.get("q") or "").strip()
@@ -505,13 +528,7 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
         cached_release = _read_release_from_cosmos(best_match_id)
         if cached_release is not None:
             extra_cands = _itunes_search_candidates(title, artist, limit=6) if (title and not artist and not barcode) else []
-            versions = []
-            if isinstance(cached_release, dict):
-                for k in ("versions", "editions", "releases"):
-                    val = cached_release.get(k)
-                    if isinstance(val, list) and val:
-                        versions = val
-                        break
+            versions = _extract_release_versions(cached_release)
             return func.HttpResponse(
                 json.dumps(
                     {
