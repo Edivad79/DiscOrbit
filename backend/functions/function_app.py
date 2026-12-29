@@ -118,6 +118,35 @@ def _itunes_fallback_lookup(title: str, artist: str) -> Optional[Dict[str, Any]]
         logging.warning("Fallback iTunes fallito: %s", exc)
         return None
 
+def _itunes_search_candidates(title: str, artist: str, limit: int = 6):
+    term = " ".join(p for p in (artist, title) if p).strip()
+    if not term:
+        return []
+    try:
+        resp = requests.get(
+            "https://itunes.apple.com/search",
+            params={"term": term, "entity": "album", "limit": max(limit, 6)},
+            timeout=5,
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+        out = []
+        for item in results:
+            cover = (item.get("artworkUrl100") or "").replace("100x100bb", "600x600bb") or None
+            out.append({
+                "id": str(item.get("collectionId") or ""),
+                "title": item.get("collectionName") or title,
+                "artist": item.get("artistName") or artist,
+                "year": (item.get("releaseDate") or "")[:4] or None,
+                "coverUrl": cover,
+                "source": "itunes",
+                "tracks": [],
+            })
+        return _dedupe_candidates(out)[:limit]
+    except Exception as exc:
+        logging.warning("Ricerca multipla iTunes fallita: %s", exc)
+        return []
+
 
 def _itunes_barcode_lookup(barcode: str) -> Optional[Dict[str, Any]]:
     clean = "".join(ch for ch in barcode if ch.isdigit())
@@ -391,7 +420,7 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
                 payload = {"found": True, "match_mode": "fallback_itunes", "release": fallback, "versions": [], "candidates": []}
                 _cache_set(cache_key, payload)
                 return func.HttpResponse(json.dumps(payload, ensure_ascii=False), status_code=200, mimetype="application/json")
-            if barcode:
+            if barcode and barcode.isdigit() and len(barcode) >= 8:
                 fb_upc = _itunes_barcode_lookup(barcode)
                 if fb_upc:
                     payload = {
@@ -430,9 +459,11 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
         if not releases:
             suggestions = []
             try:
-                fb = _itunes_fallback_lookup(title, artist)
-                if fb:
-                    suggestions.append(fb)
+                suggestions = _itunes_search_candidates(title, artist, limit=6)
+                if not suggestions:
+                    fb = _itunes_fallback_lookup(title, artist)
+                    if fb:
+                        suggestions.append(fb)
             except Exception:
                 pass
             if suggestions:
@@ -461,8 +492,18 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
         best_match_id = releases[0]["id"]
         cached_release = _read_release_from_cosmos(best_match_id)
         if cached_release is not None:
+            extra_cands = _itunes_search_candidates(title, artist, limit=5) if (title and not artist and not barcode) else []
             return func.HttpResponse(
-                json.dumps({"found": True, "release": cached_release, "cache": "cosmos"}, ensure_ascii=False),
+                json.dumps(
+                    {
+                        "found": True,
+                        "release": cached_release,
+                        "candidates": extra_cands,
+                        "suggestions": extra_cands,
+                        "cache": "cosmos",
+                    },
+                    ensure_ascii=False,
+                ),
                 status_code=200,
                 mimetype="application/json",
             )
