@@ -174,7 +174,12 @@ export default function App() {
 
       const rawJson = (await res.json()) as Record<string, unknown>;
       const parsed = normalizeReleases(rawJson);
-      const rawCandidates = normalizeReleases({ candidates: rawJson.candidates ?? [] });
+      const rawCandidates = normalizeReleases({
+        candidates: [
+          ...(Array.isArray(rawJson.candidates) ? rawJson.candidates : []),
+          ...(Array.isArray(rawJson.suggestions) ? rawJson.suggestions : []),
+        ],
+      });
 
       // Deduplica finale
       const seen = new Set<string>();
@@ -205,7 +210,18 @@ export default function App() {
       setResults([]);
       setSuggestions(sug);
       setNotice(sug.length > 0 ? "Forse cercavi uno di questi dischi:" : null);
-      if (sug.length === 0) setWarning(fallbackMessage(404));
+      if (rawJson.needs_title) {
+        setWarning(
+          String(
+            rawJson.message ??
+              "Non basta solo l'autore: inserisci anche un titolo oppure scegli uno dei candidati."
+          )
+        );
+      } else if (sug.length === 0) {
+        setWarning(String(rawJson.message ?? fallbackMessage(404)));
+      } else if (rawJson.message && rawJson.match_mode === "did_you_mean") {
+        setWarning(String(rawJson.message));
+      }
     } catch {
       setResults([]);
       const sug = buildFallbackSuggestions(t, a);
