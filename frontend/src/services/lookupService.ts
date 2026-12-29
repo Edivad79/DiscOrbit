@@ -99,6 +99,7 @@ export async function lookupRelease(
       method: "GET",
       headers: {
         Accept: "application/json",
+        ...(appConfig.functionsKey ? { "x-functions-key": appConfig.functionsKey } : {}),
       },
       signal: controller.signal,
     });

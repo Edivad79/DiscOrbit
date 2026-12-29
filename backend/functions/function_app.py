@@ -89,6 +89,44 @@ def _cache_set(key: str, payload: Dict[str, Any]) -> None:
         _LOOKUP_CACHE.pop(oldest_key, None)
     _LOOKUP_CACHE[key] = (time.monotonic(), payload)
 
+
+def _itunes_album_tracks(collection_id: Any) -> List[Dict[str, Any]]:
+    cid = str(collection_id or "").strip()
+    if not cid.isdigit():
+        return []
+    cache_key = f"itunes_tracks:{cid}"
+    cached = _cache_get(cache_key)
+    if isinstance(cached, list):
+        return cached
+    try:
+        resp = requests.get(
+            "https://itunes.apple.com/lookup",
+            params={"id": cid, "entity": "song", "limit": 200},
+            headers={"User-Agent": "DiscOrbit/1.0"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        data = resp.json() if resp.content else {}
+        results = data.get("results") if isinstance(data, dict) else []
+        tracks: List[Dict[str, Any]] = []
+        for idx, item in enumerate(results or []):
+            if not isinstance(item, dict) or item.get("wrapperType") != "track":
+                continue
+            title = str(item.get("trackName") or "").strip()
+            if not title:
+                continue
+            pos = item.get("trackNumber") or (idx + 1)
+            tracks.append({
+                "position": str(pos),
+                "title": title,
+                "duration_ms": item.get("trackTimeMillis"),
+            })
+        _cache_set(cache_key, tracks)
+        return tracks
+    except Exception as exc:
+        logging.warning("Recupero tracce iTunes fallito per %s: %s", cid, exc)
+        return []
+
 def _itunes_fallback_lookup(title: str, artist: str) -> Optional[Dict[str, Any]]:
     term = " ".join(p for p in (artist, title) if p).strip()
     if not term:
@@ -112,11 +150,40 @@ def _itunes_fallback_lookup(title: str, artist: str) -> Optional[Dict[str, Any]]
             "year": (top.get("releaseDate") or "")[:4] or None,
             "coverUrl": cover,
             "source": "itunes",
-            "tracks": [],
+            "tracks": _itunes_album_tracks(top.get("collectionId") or top.get("id")),
         }
     except Exception as exc:
         logging.warning("Fallback iTunes fallito: %s", exc)
         return None
+
+def _itunes_search_candidates(title: str, artist: str, limit: int = 6):
+    term = " ".join(p for p in (artist, title) if p).strip()
+    if not term:
+        return []
+    try:
+        resp = requests.get(
+            "https://itunes.apple.com/search",
+            params={"term": term, "entity": "album", "limit": max(limit, 6)},
+            timeout=5,
+        )
+        resp.raise_for_status()
+        results = resp.json().get("results") or []
+        out = []
+        for item in results:
+            cover = (item.get("artworkUrl100") or "").replace("100x100bb", "600x600bb") or None
+            out.append({
+                "id": str(item.get("collectionId") or ""),
+                "title": item.get("collectionName") or title,
+                "artist": item.get("artistName") or artist,
+                "year": (item.get("releaseDate") or "")[:4] or None,
+                "coverUrl": cover,
+                "source": "itunes",
+                "tracks": _itunes_album_tracks(item.get("collectionId") or item.get("id")),
+            })
+        return _dedupe_candidates(out)[:limit]
+    except Exception as exc:
+        logging.warning("Ricerca multipla iTunes fallita: %s", exc)
+        return []
 
 
 def _itunes_barcode_lookup(barcode: str) -> Optional[Dict[str, Any]]:
@@ -144,11 +211,24 @@ def _itunes_barcode_lookup(barcode: str) -> Optional[Dict[str, Any]]:
             "barcode": clean,
             "coverUrl": cover,
             "source": "itunes_upc",
-            "tracks": [],
+            "tracks": _itunes_album_tracks(best.get("collectionId") or best.get("trackId")),
         }
     except Exception as exc:
         logging.warning("Fallback iTunes barcode fallito per %s: %s", clean, exc)
         return None
+
+
+def _extract_release_versions(obj):
+    if not isinstance(obj, dict):
+        return []
+    out = []
+    for k in ("versions", "editions", "releases", "alternate_releases", "other_versions"):
+        val = obj.get(k)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    out.append(item)
+    return _dedupe_candidates(out)[:15]
 
 
 def _dedupe_candidates(items):
@@ -301,8 +381,21 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
     - ?title=The+Dark+Side+of+the+Moon&artist=Pink+Floyd
     """
     barcode = (req.params.get("barcode") or "").strip()
+    _bc_digits = "".join(ch for ch in barcode if ch.isdigit())
+    if barcode and (len(_bc_digits) not in (8, 12, 13, 14) or len(set(_bc_digits)) <= 1):
+        return func.HttpResponse(
+            json.dumps(
+                {"found": False, "match_mode": "not_found", "message": "Barcode non valido o inesistente."},
+                ensure_ascii=False,
+            ),
+            status_code=404,
+            mimetype="application/json",
+        )
     title = (req.params.get("title") or "").strip()
     artist = (req.params.get("artist") or "").strip()
+    q = (req.params.get("q") or "").strip()
+    if q and not title and not artist and not barcode:
+        title = q
 
     if not barcode and not title and not artist:
         return func.HttpResponse(
@@ -337,14 +430,24 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
             cands = _dedupe_candidates(cands)[:8]
         except Exception:
             cands = []
+        if not cands:
+            try:
+                fb = _itunes_fallback_lookup("", artist)
+                if fb:
+                    cands = [fb]
+            except Exception:
+                pass
         return func.HttpResponse(
             json.dumps(
                 {
                     "found": False,
                     "match_mode": "artist_candidates",
+                    "needs_title": True,
+                    "message": "Non basta solo l'autore: inserisci anche un titolo oppure scegli uno dei candidati.",
                     "release": None,
                     "versions": [],
                     "candidates": cands,
+                    "suggestions": cands,
                 },
                 ensure_ascii=False,
             ),
@@ -375,10 +478,22 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
             logging.warning("MusicBrainz lookup fallito, provo fallback iTunes: %s", mb_err)
             fallback = _itunes_fallback_lookup(title, artist)
             if fallback:
-                payload = {"found": True, "match_mode": "fallback_itunes", "release": fallback, "versions": [], "candidates": []}
+                cands_q = _itunes_search_candidates(q or title, artist, limit=6) if (q and not artist and not title) else []
+                extra_title_cands = _itunes_search_candidates(title, "", limit=6) if (title and not artist and not barcode) else []
+                merged_cands = _dedupe_candidates((cands_q or []) + extra_title_cands)[:6]
+                is_dym = bool(cands_q)
+                payload = {
+                    "found": True if not is_dym else False,
+                    "match_mode": "did_you_mean" if is_dym else "fallback_itunes",
+                    "message": "Forse cercavi uno di questi titoli?" if is_dym else None,
+                    "release": None if is_dym else fallback,
+                    "versions": [],
+                    "candidates": merged_cands,
+                    "suggestions": merged_cands,
+                }
                 _cache_set(cache_key, payload)
                 return func.HttpResponse(json.dumps(payload, ensure_ascii=False), status_code=200, mimetype="application/json")
-            if barcode:
+            if barcode and barcode.isdigit() and len(barcode) in (8, 12, 13, 14) and len(set(barcode)) > 1:
                 fb_upc = _itunes_barcode_lookup(barcode)
                 if fb_upc:
                     payload = {
@@ -415,8 +530,34 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
         releases = search_res.get("releases", [])
 
         if not releases:
+            suggestions = []
+            try:
+                suggestions = _itunes_search_candidates(title, artist, limit=6)
+                if not suggestions:
+                    fb = _itunes_fallback_lookup(title, artist)
+                    if fb:
+                        suggestions.append(fb)
+            except Exception:
+                pass
+            if suggestions:
+                return func.HttpResponse(
+                    json.dumps(
+                        {
+                            "found": False,
+                            "match_mode": "did_you_mean",
+                            "message": "Forse cercavi uno di questi titoli?",
+                            "release": None,
+                            "versions": [],
+                            "candidates": suggestions,
+                            "suggestions": suggestions,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    status_code=200,
+                    mimetype="application/json",
+                )
             return func.HttpResponse(
-                json.dumps({"found": False, "message": "Nessun disco trovato su MusicBrainz."}),
+                json.dumps({"found": False, "match_mode": "not_found", "message": "Nessun disco trovato."}),
                 status_code=404,
                 mimetype="application/json",
             )
@@ -424,8 +565,20 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
         best_match_id = releases[0]["id"]
         cached_release = _read_release_from_cosmos(best_match_id)
         if cached_release is not None:
+            extra_cands = _itunes_search_candidates(title, artist, limit=6) if (title and not artist and not barcode) else []
+            versions = _extract_release_versions(cached_release)
             return func.HttpResponse(
-                json.dumps({"found": True, "release": cached_release, "cache": "cosmos"}, ensure_ascii=False),
+                json.dumps(
+                    {
+                        "found": True,
+                        "release": cached_release,
+                        "versions": versions,
+                        "candidates": extra_cands,
+                        "suggestions": extra_cands,
+                        "cache": "cosmos",
+                    },
+                    ensure_ascii=False,
+                ),
                 status_code=200,
                 mimetype="application/json",
             )
@@ -443,8 +596,8 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
                 _cache_set(cache_key, payload)
                 return func.HttpResponse(json.dumps(payload, ensure_ascii=False), status_code=200, mimetype="application/json")
             return func.HttpResponse(
-                json.dumps({"found": False, "error": "Dettaglio disco non disponibile al momento."}, ensure_ascii=False),
-                status_code=503,
+                json.dumps({"found": False, "match_mode": "not_found", "message": "Nessun disco trovato."}, ensure_ascii=False),
+                status_code=404,
                 mimetype="application/json",
             )
 

@@ -1,3 +1,4 @@
+import { appConfig } from "../config/env";
 ﻿import {
   envBConfig,
   getEnvBContainerPartitionKey,
@@ -172,6 +173,7 @@ async function envBRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${baseUrl}${path}`, {
     headers: {
       "Content-Type": "application/json",
+      ...(appConfig.functionsKey ? { "x-functions-key": appConfig.functionsKey } : {}),
       ...(init?.headers ?? {}),
     },
     ...init,
