@@ -303,6 +303,9 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
     barcode = (req.params.get("barcode") or "").strip()
     title = (req.params.get("title") or "").strip()
     artist = (req.params.get("artist") or "").strip()
+    q = (req.params.get("q") or "").strip()
+    if q and not title and not artist and not barcode:
+        title = q
 
     if not barcode and not title and not artist:
         return func.HttpResponse(
@@ -342,6 +345,8 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
                 {
                     "found": False,
                     "match_mode": "artist_candidates",
+                    "needs_title": True,
+                    "message": "Non basta solo l'autore: inserisci anche un titolo oppure scegli uno dei candidati.",
                     "release": None,
                     "versions": [],
                     "candidates": cands,
@@ -415,8 +420,32 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
         releases = search_res.get("releases", [])
 
         if not releases:
+            suggestions = []
+            try:
+                fb = _itunes_fallback_lookup(title, artist)
+                if fb:
+                    suggestions.append(fb)
+            except Exception:
+                pass
+            if suggestions:
+                return func.HttpResponse(
+                    json.dumps(
+                        {
+                            "found": False,
+                            "match_mode": "did_you_mean",
+                            "message": "Forse cercavi uno di questi titoli?",
+                            "release": None,
+                            "versions": [],
+                            "candidates": suggestions,
+                            "suggestions": suggestions,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    status_code=200,
+                    mimetype="application/json",
+                )
             return func.HttpResponse(
-                json.dumps({"found": False, "message": "Nessun disco trovato su MusicBrainz."}),
+                json.dumps({"found": False, "match_mode": "not_found", "message": "Nessun disco trovato."}),
                 status_code=404,
                 mimetype="application/json",
             )
