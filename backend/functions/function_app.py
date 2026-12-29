@@ -417,7 +417,16 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
             logging.warning("MusicBrainz lookup fallito, provo fallback iTunes: %s", mb_err)
             fallback = _itunes_fallback_lookup(title, artist)
             if fallback:
-                payload = {"found": True, "match_mode": "fallback_itunes", "release": fallback, "versions": [], "candidates": []}
+                cands_q = _itunes_search_candidates(q or title, artist, limit=6) if (q and not artist and not title) else []
+                payload = {
+                    "found": True if not cands_q else False,
+                    "match_mode": "did_you_mean" if cands_q else "fallback_itunes",
+                    "message": "Forse cercavi uno di questi titoli?" if cands_q else None,
+                    "release": None if cands_q else fallback,
+                    "versions": [],
+                    "candidates": cands_q,
+                    "suggestions": cands_q,
+                }
                 _cache_set(cache_key, payload)
                 return func.HttpResponse(json.dumps(payload, ensure_ascii=False), status_code=200, mimetype="application/json")
             if barcode and barcode.isdigit() and len(barcode) >= 8:
@@ -492,12 +501,14 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
         best_match_id = releases[0]["id"]
         cached_release = _read_release_from_cosmos(best_match_id)
         if cached_release is not None:
-            extra_cands = _itunes_search_candidates(title, artist, limit=5) if (title and not artist and not barcode) else []
+            extra_cands = _itunes_search_candidates(title, artist, limit=6) if (title and not artist and not barcode) else []
+            versions = cached_release.get("versions") if isinstance(cached_release, dict) and isinstance(cached_release.get("versions"), list) else []
             return func.HttpResponse(
                 json.dumps(
                     {
                         "found": True,
                         "release": cached_release,
+                        "versions": versions,
                         "candidates": extra_cands,
                         "suggestions": extra_cands,
                         "cache": "cosmos",
@@ -521,7 +532,7 @@ def lookup_release(req: func.HttpRequest) -> func.HttpResponse:
                 _cache_set(cache_key, payload)
                 return func.HttpResponse(json.dumps(payload, ensure_ascii=False), status_code=200, mimetype="application/json")
             return func.HttpResponse(
-                json.dumps({"found": False, "error": "Dettaglio disco non disponibile al momento."}, ensure_ascii=False),
+                json.dumps({"found": False, "error": "Nessun disco trovato."}, ensure_ascii=False),
                 status_code=503,
                 mimetype="application/json",
             )
