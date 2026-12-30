@@ -632,32 +632,140 @@ from urllib.parse import urlparse
 from azure.ai.formrecognizer import DocumentAnalysisClient
 
 
+BOOK_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "book_cover_metadata",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "title": {"type": ["string", "null"]},
+                "subtitle": {"type": ["string", "null"]},
+                "authors": {"type": "array", "items": {"type": "string"}},
+                "barcode": {"type": ["string", "null"]},
+                "isbn13": {"type": ["string", "null"]},
+                "isbn10": {"type": ["string", "null"]},
+                "publisher": {"type": ["string", "null"]},
+                "edition": {"type": ["string", "null"]},
+                "language": {"type": ["string", "null"]},
+                "confidence": {"type": "number"},
+                "needs_review": {"type": "boolean"},
+            },
+            "required": [
+                "title",
+                "subtitle",
+                "authors",
+                "barcode",
+                "isbn13",
+                "isbn10",
+                "publisher",
+                "edition",
+                "language",
+                "confidence",
+                "needs_review",
+            ],
+        },
+    },
+}
+
+
+def _parse_book_metadata_with_openai(
+    ocr_text: str,
+    image_bytes: bytes | None = None,
+    content_type: str = "image/jpeg",
+) -> dict:
+    endpoint = os.getenv("AZURE_OPENAI_ENDPOINT", "").strip()
+    deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT", "").strip()
+    if not endpoint or not deployment:
+        return {
+            "title": None,
+            "subtitle": None,
+            "authors": [],
+            "barcode": None,
+            "isbn13": None,
+            "isbn10": None,
+            "publisher": None,
+            "edition": None,
+            "language": None,
+            "confidence": 0.0,
+            "needs_review": True,
+        }
+
+    import base64
+    from azure.identity import get_bearer_token_provider
+    from openai import AzureOpenAI
+
+    token_provider = get_bearer_token_provider(
+        DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default"
+    )
+    client = AzureOpenAI(
+        azure_endpoint=endpoint,
+        azure_ad_token_provider=token_provider,
+        api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2024-10-21"),
+    )
+
+    system_prompt = (
+        "Estrai i metadati di una copertina (libro o album/disco) dal testo OCR e/o dall'immagine. "
+        "Non copiare mai l'intero testo o piu campi insieme dentro title. "
+        "Separa title (titolo libro o album), subtitle e authors (autori o artisti). "
+        "Se un campo non e chiaramente leggibile, usa null ([] per authors) e imposta needs_review: true. "
+        "Normalizza isbn13 e isbn10 solo con cifre (e eventuale X per ISBN-10); barcode deve contenere il barcode/EAN/UPC se presente."
+    )
+
+    user_content = [{"type": "text", "text": f"Testo OCR:\n{ocr_text}"}]
+    if image_bytes:
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        user_content.append(
+            {"type": "image_url", "image_url": {"url": f"data:{content_type};base64,{b64}"}}
+        )
+
+    resp = client.chat.completions.create(
+        model=deployment,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        response_format=BOOK_SCHEMA,
+        temperature=0,
+    )
+    return json.loads(resp.choices[0].message.content)
+
+
 @app.queue_trigger(
     arg_name="msg",
     queue_name="ocr-queue",
     connection="DiscorbitStorage",
 )
 def process_cover_ocr(msg: func.QueueMessage) -> None:
-    """Legge l'evento Event Grid dalla coda, esegue OCR via Document Intelligence e salva il risultato JSON."""
+    """Legge un evento Event Grid o un messaggio diretto dalla coda, esegue OCR + AI parsing e salva il JSON."""
     raw_body = msg.get_body().decode("utf-8")
     logging.info("Messaggio ricevuto su ocr-queue: %s", raw_body)
 
-    event_data = json.loads(raw_body)
-    if isinstance(event_data, list):
-        event_data = event_data[0]
+    payload = json.loads(raw_body)
+    if isinstance(payload, list):
+        payload = payload[0]
 
-    blob_url = (event_data.get("data") or {}).get("url")
-    if not blob_url:
-        logging.warning("Evento privo di data.url, ignorato.")
+    container_name = None
+    blob_name = None
+
+    if isinstance(payload, dict):
+        if payload.get("blobName"):
+            blob_name = payload["blobName"].lstrip("/")
+            container_name = (payload.get("container") or "covers").strip("/")
+        else:
+            blob_url = (payload.get("data") or {}).get("url") or payload.get("url")
+            if blob_url:
+                parsed = urlparse(blob_url)
+                path_parts = parsed.path.lstrip("/").split("/", 1)
+                if len(path_parts) == 2:
+                    container_name, blob_name = path_parts
+
+    if not container_name or not blob_name:
+        logging.warning("Messaggio privo di riferimenti blob validi, ignorato.")
         return
 
-    parsed = urlparse(blob_url)
-    path_parts = parsed.path.lstrip("/").split("/", 1)
-    if len(path_parts) != 2:
-        logging.warning("Path blob non valido: %s", parsed.path)
-        return
-
-    container_name, blob_name = path_parts
     credential = DefaultAzureCredential()
     blob_service = BlobServiceClient(
         account_url=f"https://{STORAGE_ACCOUNT_NAME}.blob.core.windows.net",
@@ -666,30 +774,52 @@ def process_cover_ocr(msg: func.QueueMessage) -> None:
     out_container = os.getenv("OCR_RESULTS_CONTAINER_NAME", "ocr-results")
 
     try:
-        image_bytes = (
-            blob_service.get_blob_client(container=container_name, blob=blob_name)
-            .download_blob()
-            .readall()
-        )
+        blob_client = blob_service.get_blob_client(container=container_name, blob=blob_name)
+        image_bytes = blob_client.download_blob().readall()
+
         doc_endpoint = os.environ["DOC_INTEL_ENDPOINT"]
         doc_client = DocumentAnalysisClient(endpoint=doc_endpoint, credential=credential)
         poller = doc_client.begin_analyze_document("prebuilt-read", document=image_bytes)
         result = poller.result()
 
         lines = [line.content for page in result.pages for line in page.lines]
+        full_text = result.content or ""
+
+        try:
+            parsed_meta = _parse_book_metadata_with_openai(full_text, image_bytes=image_bytes)
+            ai_status = "succeeded"
+        except Exception as ai_exc:
+            logging.warning("Parsing AI fallito per %s/%s: %r", container_name, blob_name, ai_exc)
+            parsed_meta = {
+                "title": None,
+                "subtitle": None,
+                "authors": [],
+                "barcode": None,
+                "isbn13": None,
+                "isbn10": None,
+                "publisher": None,
+                "edition": None,
+                "language": None,
+                "confidence": 0.0,
+                "needs_review": True,
+            }
+            ai_status = "fallback"
+
         ocr_payload = {
-            "status": "succeeded",
+            "status": "needs_review" if parsed_meta.get("needs_review") else "succeeded",
+            "ai_status": ai_status,
             "source_blob": f"{container_name}/{blob_name}",
-            "full_text": result.content,
+            "full_text": full_text,
             "lines": lines,
             "line_count": len(lines),
+            "metadata": parsed_meta,
         }
         blob_service.get_blob_client(container=out_container, blob=f"{blob_name}.json").upload_blob(
             json.dumps(ocr_payload, ensure_ascii=False, indent=2),
             overwrite=True,
             content_settings=ContentSettings(content_type="application/json"),
         )
-        logging.info("OCR completato e salvato in %s/%s.json", out_container, blob_name)
+        logging.info("OCR + AI completato e salvato in %s/%s.json", out_container, blob_name)
     except Exception as exc:
         logging.exception("Errore durante OCR per %s/%s", container_name, blob_name)
         err_payload = {"status": "error", "source_blob": f"{container_name}/{blob_name}", "error": repr(exc)}
