@@ -1063,6 +1063,7 @@ def _build_album_summary_fallback(artist: str, title: str, raw_text: str, tracks
 @app.route(route="env-b/extract-translate", methods=["POST"])
 def env_b_extract_translate(req: func.HttpRequest) -> func.HttpResponse:
     try:
+        resolve_authenticated_user_id(req)
         body = req.get_json()
         mode = (body.get("mode") or "translate").strip().lower()
         raw_text = (body.get("rawText") or body.get("ocrText") or "").strip()
@@ -1147,6 +1148,8 @@ def env_b_extract_translate(req: func.HttpRequest) -> func.HttpResponse:
             "tracks_detail": mapped_tracks,
         }, status_code=200)
 
+    except AuthError as exc:
+        return _json_resp({"error": exc.message}, status_code=exc.status_code)
     except ValueError as exc:
         return _json_resp({"error": f"JSON non valido: {exc}"}, status_code=400)
     except requests.HTTPError as exc:
