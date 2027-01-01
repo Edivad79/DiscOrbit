@@ -3,6 +3,9 @@ import { appConfig } from "./config/env";
 import { extractTranslateEnvB, type EnvBExtractionResult } from "./services/envBServices";
 import { lookupRelease, LookupError, type LookupResponse } from "./services/lookupService";
 import "./App.css";
+// DISCORBIT_ENTRA_UI_V1
+import { getEntraSession, isEntraAuthenticated } from "./auth/entraAuth";
+import { loginMicrosoftUnisa, logoutMicrosoftUnisa } from "./auth/msalUnisaClient";
 
 type TabKey = "search" | "translate" | "collection" | "tips";
 interface TrackInfo { position: string; title: string; }
@@ -129,7 +132,7 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
 
-  const lockMessage = () => setWarning("Accesso Microsoft e salvataggio in raccolta sono bloccati in questa fase.");
+  const lockMessage = () => setWarning("Accedi con Microsoft UNISA per visualizzare o salvare nella raccolta.");
   const fallbackMessage = (status?: number) =>
     status === 503
       ? "Ricerca temporaneamente lenta o non disponibile (catalogo esterno lento). Riprova tra qualche secondo."
@@ -504,7 +507,23 @@ const handleExtract = async (mode: "translate" | "summary") => {
           <button type="button" className={tab === "translate" ? "nav-btn active" : "nav-btn"} onClick={() => setTab("translate")}>Traduci e riassumi</button>
           <button type="button" className={tab === "collection" ? "nav-btn active" : "nav-btn"} onClick={() => setTab("collection")}>La mia raccolta</button>
           <button type="button" className={tab === "tips" ? "nav-btn active" : "nav-btn"} onClick={() => setTab("tips")}>Consigli</button>
-          <button type="button" className="ms-btn" aria-disabled="true" onClick={lockMessage}><span className="ms-squares" aria-hidden="true"><i /><i /><i /><i /></span>Accedi con Microsoft</button>
+          <button
+      type="button"
+      className="ms-btn"
+      onClick={async () => {
+        try {
+          const clientId = (import.meta.env.VITE_ENTRA_CLIENT_ID as string | undefined)?.trim() ?? "";
+          const authority = (import.meta.env.VITE_ENTRA_AUTHORITY as string | undefined)?.trim() || "https://login.microsoftonline.com/organizations";
+          const rawScope = (import.meta.env.VITE_ENTRA_SCOPE as string | undefined)?.trim() ?? "";
+          const scopes = rawScope ? [rawScope] : ["openid", "profile", "email"];
+          const sess = await loginMicrosoftUnisa(clientId, authority, scopes);
+          setNotice(`Accesso UNISA completato: ${sess.displayName ?? sess.userId}`);
+          setWarning(null);
+        } catch (err) {
+          setWarning(err instanceof Error ? err.message : "Errore accesso Microsoft UNISA.");
+        }
+      }}
+    ><span className="ms-squares" aria-hidden="true"><i /><i /><i /><i /></span>{isEntraAuthenticated() ? (getEntraSession()?.displayName ?? "UNISA connesso") : "Accedi con Microsoft"}</button>
         </nav>
       </header>
       <main className="container">
@@ -748,7 +767,28 @@ const handleExtract = async (mode: "translate" | "summary") => {
             {summaryText && <article className="box-card"><h3>Riassunto</h3><p>{summaryText}</p></article>}
           </section>
         )}
-        {tab === "collection" && <section className="card"><h1>La mia raccolta</h1><p className="warn">La raccolta è bloccata in questa fase: l&apos;accesso Microsoft sarà attivo nella fase successiva.</p></section>}
+        {tab === "collection" && (
+      <section className="card">
+        <h1>La mia raccolta</h1>
+        {!isEntraAuthenticated() ? (
+          <p className="warn">Accedi con Microsoft UNISA per visualizzare i dischi salvati e gestire la bozza.</p>
+        ) : (
+          <div className="actions">
+            <span className="album-meta">Utente: {getEntraSession()?.email ?? getEntraSession()?.userId}</span>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={async () => {
+                const clientId = (import.meta.env.VITE_ENTRA_CLIENT_ID as string | undefined)?.trim() ?? "";
+                const authority = (import.meta.env.VITE_ENTRA_AUTHORITY as string | undefined)?.trim() || "https://login.microsoftonline.com/organizations";
+                await logoutMicrosoftUnisa(clientId, authority);
+                setNotice("Disconnesso da Microsoft UNISA.");
+              }}
+            >Esci</button>
+          </div>
+        )}
+      </section>
+    )}
         {tab === "tips" && <section className="card"><h1>Consigli</h1><ul className="track-list"><li>Cerca per <strong>Titolo</strong>; se serve, aggiungi <strong>Autore</strong> e poi <strong>Barcode</strong>.</li><li>Usa <strong>Visualizza brani</strong> per leggere la tracklist, poi <strong>Vai a traduci e riassumi</strong>.</li><li><strong>Salva</strong> e <strong>Accedi con Microsoft</strong> restano bloccati fino alla fase successiva.</li></ul></section>}
       </main>
     </div>

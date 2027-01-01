@@ -1,3 +1,4 @@
+import { getEntraBearerHeader, isEntraAuthenticated } from "../auth/entraAuth";
 import { appConfig } from "../config/env";
 ﻿import {
   envBConfig,
@@ -170,9 +171,13 @@ async function envBRequest<T>(path: string, init?: RequestInit): Promise<T> {
   if (!baseUrl) {
     throw new Error("VITE_ENV_B_API_BASE_URL non configurato.");
   }
+  if (!isEntraAuthenticated()) {
+    throw new Error("AUTH_REQUIRED: Accedi con Microsoft UNISA per usare la raccolta cloud.");
+  }
   const res = await fetch(`${baseUrl}${path}`, {
     headers: {
       "Content-Type": "application/json",
+      ...getEntraBearerHeader(),
       ...(appConfig.functionsKey ? { "x-functions-key": appConfig.functionsKey } : {}),
       ...(init?.headers ?? {}),
     },
