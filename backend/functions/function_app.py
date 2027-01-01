@@ -718,6 +718,14 @@ def _get_env_b_container(container_name: str):
     return _env_b_containers_cache[container_name]
 
 
+from entra_auth import AuthError, resolve_authenticated_user_id
+
+
+def _auth_user_id(req: func.HttpRequest, requested_user_id: Optional[str] = None) -> str:
+    uid, _ = resolve_authenticated_user_id(req, requested_user_id)
+    return uid
+
+
 def _require_user_id(raw_user_id: Optional[str]) -> str:
     uid = (raw_user_id or "").strip()
     if not uid:
@@ -736,7 +744,7 @@ def _json_resp(payload: Dict[str, Any], status_code: int = 200) -> func.HttpResp
 @app.route(route="env-b/users/{user_id}", methods=["GET", "PUT", "DELETE"])
 def env_b_user_profile(req: func.HttpRequest) -> func.HttpResponse:
     try:
-        uid = _require_user_id(req.route_params.get("user_id"))
+        uid = _auth_user_id(req, req.route_params.get("user_id"))
         container = _get_env_b_container("users")
         doc_id = f"user-{uid}"
 
@@ -770,6 +778,8 @@ def env_b_user_profile(req: func.HttpRequest) -> func.HttpResponse:
         saved = container.upsert_item(body=doc)
         clean = {k: v for k, v in saved.items() if not k.startswith("_")}
         return _json_resp({"user": clean}, status_code=200)
+    except AuthError as exc:
+        return _json_resp({"error": exc.message}, status_code=exc.status_code)
     except ValueError as exc:
         return _json_resp({"error": str(exc)}, status_code=400)
     except Exception as exc:
@@ -783,7 +793,7 @@ def env_b_scans(req: func.HttpRequest) -> func.HttpResponse:
         container = _get_env_b_container("scans")
 
         if req.method == "DELETE":
-            uid = _require_user_id(req.params.get("userId"))
+            uid = _auth_user_id(req, req.params.get("userId"))
             scan_id = (req.params.get("id") or "").strip()
             if not scan_id:
                 raise ValueError("id obbligatorio per cancellare una scansione.")
@@ -794,7 +804,7 @@ def env_b_scans(req: func.HttpRequest) -> func.HttpResponse:
                 return _json_resp({"error": "Scansione non trovata."}, status_code=404)
 
         if req.method == "GET":
-            uid = _require_user_id(req.params.get("userId"))
+            uid = _auth_user_id(req, req.params.get("userId"))
             query = "SELECT * FROM c WHERE c.userId = @userId ORDER BY c.scannedAt DESC"
             items = list(
                 container.query_items(
@@ -827,6 +837,8 @@ def env_b_scans(req: func.HttpRequest) -> func.HttpResponse:
         saved = container.upsert_item(body=doc)
         clean = {k: v for k, v in saved.items() if not k.startswith("_")}
         return _json_resp({"scan": clean}, status_code=201)
+    except AuthError as exc:
+        return _json_resp({"error": exc.message}, status_code=exc.status_code)
     except ValueError as exc:
         return _json_resp({"error": str(exc)}, status_code=400)
     except Exception as exc:
@@ -840,7 +852,7 @@ def env_b_items(req: func.HttpRequest) -> func.HttpResponse:
         container = _get_env_b_container("items")
 
         if req.method == "DELETE":
-            uid = _require_user_id(req.params.get("userId"))
+            uid = _auth_user_id(req, req.params.get("userId"))
             item_id = (req.params.get("id") or "").strip()
             if not item_id:
                 raise ValueError("id obbligatorio per cancellare un elemento.")
@@ -851,7 +863,7 @@ def env_b_items(req: func.HttpRequest) -> func.HttpResponse:
                 return _json_resp({"error": "Elemento non trovato."}, status_code=404)
 
         if req.method == "GET":
-            uid = _require_user_id(req.params.get("userId"))
+            uid = _auth_user_id(req, req.params.get("userId"))
             query = "SELECT * FROM c WHERE c.userId = @userId"
             items = list(
                 container.query_items(
@@ -891,6 +903,8 @@ def env_b_items(req: func.HttpRequest) -> func.HttpResponse:
         saved = container.upsert_item(body=doc)
         clean = {k: v for k, v in saved.items() if not k.startswith("_")}
         return _json_resp({"item": clean}, status_code=201)
+    except AuthError as exc:
+        return _json_resp({"error": exc.message}, status_code=exc.status_code)
     except ValueError as exc:
         return _json_resp({"error": str(exc)}, status_code=400)
     except Exception as exc:
