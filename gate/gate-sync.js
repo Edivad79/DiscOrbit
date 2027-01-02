@@ -374,37 +374,65 @@ const ensureRemoveClickHook = () => {
     if (!existing) host.prepend(card);
 
     card.querySelector("#dp-cancel").onclick = async () => {
+      window.__discorbitCancellingDraft = true;
+      const prevObserver = draftSyncObserver;
+      try { draftSyncObserver?.disconnect(); } catch {}
+      draftSyncObserver = null;
       try {
-        sessionStorage.removeItem("__discorbit_hidden_labels__");
-        sessionStorage.removeItem("__discorbit_del_ids__");
-        sessionStorage.removeItem("__discorbit_del_map__");
-        sessionStorage.removeItem("__discorbit_last_del_label__");
-      } catch {}
-      document.querySelectorAll('[data-discorbit-hidden-draft="1"]').forEach((el) => {
-        el.removeAttribute("data-discorbit-hidden-draft");
-        el.style.display = "";
-      });
-      saveDraft({ adds: [], deletes: [] });
-      renderProfileCard();
-      applyDraftToHomeDom();
-      toast("Bozza annullata.");
-      try { window.dispatchEvent(new CustomEvent("discorbit:draft-cancel")); } catch {}
-      for (const u of Array.from(lastGetUrls)) {
-        if (!u || /\/lookup\b/i.test(u)) continue;
         try {
-          const sep = u.includes("?") ? "&" : "?";
-          await origFetch(`${u}${sep}_cancel=${Date.now()}`, { cache: "no-store" });
+          sessionStorage.removeItem(draftKey());
+          sessionStorage.removeItem("__discorbit_hidden_labels__");
+          sessionStorage.removeItem("__discorbit_del_ids__");
+          sessionStorage.removeItem("__discorbit_del_map__");
+          sessionStorage.removeItem("__discorbit_last_del_label__");
         } catch {}
-      }
-      setTimeout(() => {
-        document.querySelectorAll('[data-discorbit-hidden-draft="1"]').forEach((el) => {
+        saveDraft({ adds: [], deletes: [] });
+        document.querySelectorAll('[data-discorbit-hidden-draft]').forEach((el) => {
           el.removeAttribute("data-discorbit-hidden-draft");
-          el.style.display = "";
+          el.style.removeProperty("display");
         });
+        document.getElementById("discorbit-draft-preview")?.remove();
         renderProfileCard();
         applyDraftToHomeDom();
-        try { window.dispatchEvent(new CustomEvent("discorbit:sync-home")); } catch {}
-      }, 250);
+        toast("Bozza annullata.");
+        try { window.dispatchEvent(new CustomEvent("discorbit:draft-cancel")); } catch {}
+        for (const u of Array.from(lastGetUrls)) {
+          if (!u || /\/lookup\b/i.test(u)) continue;
+          try {
+            const sep = u.includes("?") ? "&" : "?";
+            const r = await origFetch(`${u}${sep}_cancel=${Date.now()}`, { cache: "no-store" });
+            if (r && r.ok) {
+              const ct = r.headers.get("content-type") || "";
+              if (ct.includes("application/json")) {
+                const payload = await r.clone().json().catch(() => null);
+                try {
+                  window.dispatchEvent(new CustomEvent("discorbit:draft-cancelled-data", { detail: { url: u, payload } }));
+                } catch {}
+              }
+            }
+          } catch {}
+        }
+        setTimeout(() => {
+          document.querySelectorAll('[data-discorbit-hidden-draft]').forEach((el) => {
+            el.removeAttribute("data-discorbit-hidden-draft");
+            el.style.removeProperty("display");
+          });
+          document.getElementById("discorbit-draft-preview")?.remove();
+          renderProfileCard();
+          applyDraftToHomeDom();
+          try { window.dispatchEvent(new CustomEvent("discorbit:sync-home")); } catch {}
+          window.__discorbitCancellingDraft = false;
+        }, 250);
+      } finally {
+        if (document.body && !draftSyncObserver) {
+          draftSyncObserver = prevObserver || new MutationObserver(() => {
+            if (window.__discorbitApplyingDraft || window.__discorbitCancellingDraft) return;
+            window.__discorbitApplyingDraft = true;
+            try { applyDraftToHomeDom(); } finally { window.__discorbitApplyingDraft = false; }
+          });
+          try { draftSyncObserver.observe(document.body, { childList: true, subtree: true }); } catch {}
+        }
+      }
     };
     card.querySelector("#dp-save").onclick = async () => {
       const cur = loadDraft();
